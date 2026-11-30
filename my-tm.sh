@@ -4544,10 +4544,10 @@ _EOF
 					status_qmark "?" "the table as last read -- the destination is not attached; attach it (or mount it) and it is read live"
 				fi
 			elif is_remote_target "$_t"; then
-				status_footnote "$(remote_host "$_t") is not answering, and nothing was ever read from it -- try again when that Mac is up, or: $US ls $_h"
+				status_footnote "$(remote_host "$_t") is not answering, and its snapshots were never listed -- try again when that Mac is up, or: $US ls $_h"
 				_mark="$FN_MARK"
 			else
-				status_footnote "the destination is not attached and nothing was ever read from it -- plug it in (or mount it), then: $US ls $_h"
+				status_footnote "the destination is not attached and its snapshots were never listed -- plug it in (or mount it), then: $US ls $_h"
 				_mark="$FN_MARK"
 			fi
 		fi
@@ -12231,6 +12231,12 @@ t_test_status_remembered_space() {
 	t_match "a line says what the ?? means for that row" "$_rs_out" "^?? ejectedstore: the space as measured"
 	t_match "and how old that measurement is" "$_rs_out" "measured 1d ago"
 	t_match "and what removes it" "$_rs_out" "attach the destination and it is measured live"
+	## REGRESSION (macado, 2026-11-30): beside '?? timemachine: the space as
+	## measured 3d ago' the row's note said 'nothing was ever read from it' --
+	## the space WAS read; only the snapshots never were
+	t_eq "a measured space is never called unread" \
+		"$(printf '%s\n' "$_rs_out" | t_count_re 'ejectedstore: .*nothing was ever read')" "0"
+	t_match "the note names what was never read: the snapshots" "$_rs_out" "ejectedstore: the destination is not attached and its snapshots were never listed"
 
 	## a remembered TABLE is marked ? -- and that is explained too
 	_rs_save=$(cat "$T_ROOT/cache/locations.tsv")
@@ -12646,7 +12652,7 @@ t_test_status_footnotes() {
 	t_ne "and there is at least one" "$_sf_marks" ""
 
 	## an unattached store nobody ever read names the disk, not a scan
-	t_match "an unattached store says so" "$_sf_out" "not attached and nothing was ever read"
+	t_match "an unattached store says so" "$_sf_out" "not attached and its snapshots were never listed"
 
 	## the same store WITH a cached table keeps the plain "?" and costs no number
 	printf 'awaystore\t/Volumes/NotHereAtAll\t\n' >>"$T_ROOT/cache/locations.tsv"
