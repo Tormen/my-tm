@@ -50,20 +50,34 @@ build_id() {
 ## my-tm 0.9.1+86 (v0.9.1-86-g377d933: 86 commit(s) past v0.9.1, unreleased, ..)
 ## Git first (exact in a checkout), the stamp second -- the installed copy has
 ## no git, and the stamp lags one release step because it precedes the tag.
+## The file itself, symlinks resolved; logical directory first so /LINKS/...
+## stays /LINKS/... instead of expanding to the physical target, falling back
+## to cd -P when a relative symlink crosses a symlinked parent directory.
+_self_file() {
+	_sf_p=$0
+	_sf_i=0
+	while [ -L "$_sf_p" ] && [ "$_sf_i" -lt 40 ]; do
+		_sf_t=$(readlink "$_sf_p") || break
+		case "$_sf_t" in
+			/*) _sf_p=$_sf_t ;;
+			*)  _sf_p=$(dirname -- "$_sf_p")/$_sf_t ;;
+		esac
+		_sf_i=$(( _sf_i + 1 ))
+	done
+	_sf_d=$(cd "$(dirname -- "$_sf_p")" 2>/dev/null && pwd) ||
+		_sf_d=$(cd -P "$(dirname -- "$_sf_p")" 2>/dev/null && pwd -P) ||
+		{ abs_path "$_sf_p"; return 0; }
+	[ "$_sf_d" = "/" ] && _sf_d=""
+	printf '%s/%s\n' "$_sf_d" "$(basename -- "$_sf_p")"
+}
+
 ## The directory holding the REAL file, symlinks resolved. /LINKS/bin/<tool> is
 ## a farm link into ANOTHER repo, so asking git from there answers about THAT
 ## repo -- and once it has a tag of its own, this tool would report a stranger's
 ## release as its own.
 _self_dir() {
-	_sd_p=$0
-	while [ -L "$_sd_p" ]; do
-	  _sd_t=$(readlink "$_sd_p") || break
-	  case "$_sd_t" in
-	    /*) _sd_p=$_sd_t ;;
-	    *)  _sd_p=$(dirname "$_sd_p")/$_sd_t ;;
-	  esac
-	done
-	(cd "$(dirname "$_sd_p")" 2>/dev/null && pwd -P)
+	_sd_f=$(_self_file)
+	(cd -P "$(dirname -- "$_sd_f")" 2>/dev/null && pwd -P)
 }
 
 version_string() {
@@ -9288,12 +9302,13 @@ main() {
 		--stamp-version) cmd_stamp_version ;;
 		--version)
 			## name the FILE and its date, not just the number: my-tm is copied to
-			## a root-owned path for the daemons rather than symlinked, so a
-			## checkout and an installed copy can differ while looking identical
-			_vb=$(abs_path "$0")
+			## a root-owned path for the daemons rather than symlinked, and
+			## /LINKS/bin/my-tm is a farm link whose own mtime is when the link
+			## was created rather than when the target copy was promoted
+			_vb=$(_self_file)
 			version_string
 			printf '  %s\n' "$_vb"
-			printf '  %s\n' "$(stat -f '%Sm' -t '%Y-%m-%d %H:%M' "$_vb" 2>/dev/null)"
+			printf '  %s\n' "$(stat -L -f '%Sm' -t '%Y-%m-%d %H:%M' "$_vb" 2>/dev/null)"
 			;;
 		--run-tests)    run_tests "$@" ;;
 		*)
@@ -15619,6 +15634,19 @@ t_test_version_output() {
 	t_eq "the path is clean" "$(printf '%s' "$_out" | count_match '/./')" "0"
 	t_eq "abs_path normalises a dot component" \
 		"$(cd /tmp && abs_path ./x/y)" "/tmp/x/y"
+
+	mkdir -p "$T_ROOT/vbin" "$T_ROOT/vglobal/bin"
+	cp "$T_MYTM" "$T_ROOT/vglobal/bin/my-tm"
+	chmod +x "$T_ROOT/vglobal/bin/my-tm"
+	touch -t 202611301319 "$T_ROOT/vglobal/bin/my-tm"
+	ln -s ../vglobal/bin/my-tm "$T_ROOT/vbin/my-tm"
+	touch -h -t 202609281953 "$T_ROOT/vbin/my-tm"
+	_lout=$( MY_TM_CONFIG="$T_ROOT/version.conf" "$T_ROOT/vbin/my-tm" --version 2>/dev/null )
+	t_eq "through a symlink: prints the resolved file, not the link" \
+		"$(printf '%s\n' "$_lout" | sed -n '2p')" "  $T_ROOT/vglobal/bin/my-tm"
+	t_eq "and its own date, not the symlink's" \
+		"$(printf '%s\n' "$_lout" | sed -n '3p')" "  2026-11-30 13:19"
+	rm -rf "$T_ROOT/vbin" "$T_ROOT/vglobal"
 }
 
 ## The suite runs in BLOCKS, in parallel. A place lost between them would be
