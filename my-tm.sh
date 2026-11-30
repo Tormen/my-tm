@@ -2277,16 +2277,22 @@ snapshot_gone() {
 ## by anyone else. hdiutil knows; the mount table alone does not say which
 ## volume came from which image.
 image_mountpoint() {
-	_pl=$(tmp_file hdi) || return 1
-	hdiutil info -plist >"$_pl" 2>/dev/null || { rm -f "$_pl"; return 1; }
-	_mp=$(plutil -p "$_pl" 2>/dev/null | awk -v img="$1" '
-		/"image-path" =>/ { p = $0; sub(/^[^>]*=> /, "", p); gsub(/"/, "", p);
-		                    here = (p == img) }
-		here && /"mount-point" =>/ && !f { m = $0; sub(/^[^>]*=> /, "", m);
-		                    gsub(/"/, "", m); print m; f = 1 }')
-	rm -f "$_pl"
+	_mp=$(images_attached | awk -F'\t' -v img="$1" '$1 == img && !f { print $2; f = 1 }')
 	[ -n "$_mp" ] || return 1
 	printf '%s\n' "$_mp"
+	return 0
+}
+
+## Every image attached right now that has a mounted volume:
+## image-path <TAB> mount-point, one line each
+images_attached() {
+	_ia=$(tmp_file hdi) || return 1
+	hdiutil info -plist >"$_ia" 2>/dev/null || { rm -f "$_ia"; return 1; }
+	plutil -p "$_ia" 2>/dev/null | awk '
+		/"image-path" =>/ { p = $0; sub(/^[^>]*=> /, "", p); gsub(/"/, "", p); f = 0 }
+		/"mount-point" =>/ && p != "" && !f { m = $0; sub(/^[^>]*=> /, "", m);
+		                    gsub(/"/, "", m); printf "%s\t%s\n", p, m; f = 1 }'
+	rm -f "$_ia"
 	return 0
 }
 
