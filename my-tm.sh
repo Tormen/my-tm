@@ -263,6 +263,8 @@ POST_BACKUP_DEFAULT="eject"
 NOTIFY_CMD=""
 NO_EJECT_FLAGFILE="$DATA_BASE_DIR/my-tm/no-eject"
 LOCKFILE="$DATA_BASE_DIR/my-tm/backup.lock"
+LAST_BACKUP_RECORD="$DATA_BASE_DIR/my-tm/last-backup"
+TRIGGER_MIN_AGE="1d"
 NOTIFY_BEGIN=0
 NOTIFY_END=1
 EJECT_RETRIES=10
@@ -660,6 +662,12 @@ CCC_CLI="/Applications/Carbon Copy Cloner.app/Contents/MacOS/ccc"
 NOTIFY_CMD=""                   # optional external notifier; empty = osascript
 NO_EJECT_FLAGFILE="$DATA_BASE_DIR/my-tm/no-eject"
 LOCKFILE="$DATA_BASE_DIR/my-tm/backup.lock"
+LAST_BACKUP_RECORD="$DATA_BASE_DIR/my-tm/last-backup"  # <this>.<SET>: when that
+                                # set's backup last finished; `backup` writes it
+                                # on success only
+TRIGGER_MIN_AGE="1d"            # `trigger` asks for no backup while the set's
+                                # last finished one is younger than this:
+                                # <N>s|m|h|d; 0 = no limit
 NOTIFY_BEGIN=0; NOTIFY_END=1
 EJECT_RETRIES=10; EJECT_WAIT=5
 LSOF_TIMEOUT=10                 # s the mount sweep waits for lsof. lsof walks
@@ -7134,16 +7142,50 @@ do_post_backup() {
 ##
 ## NOT `kickstart -k`: -k kills a running instance first, which for a backup
 ## means killing the backup you were asking for.
+##
+## At most one per TRIGGER_MIN_AGE: a caller such as my-network-change asks on
+## every network change and leaves the limit to my-tm, which keeps the record
+## of when each set's backup last finished.
 cmd_trigger() {
 	_tr_set=$(backup_set_resolve "${1:-}") || return 1
 	_tr_job=$(backup_job_label "$_tr_set")
 	[ -n "$_tr_job" ] || err "no backup job is configured (BACKUP_JOB)"
 	[ -f "$JOBS_DIR/$_tr_job.plist" ] ||
 		err "$_tr_job is not installed, so there is nothing to ask -- $US --install writes it"
+	_tr_min=$(parse_interval "$TRIGGER_MIN_AGE") ||
+		err "TRIGGER_MIN_AGE is '$TRIGGER_MIN_AGE' -- give it as <N>s|m|h|d, or 0 for no limit"
+	_tr_last=""; _tr_since=""
+	if _tr_ep=$(last_backup_epoch "$_tr_set"); then
+		_tr_age=$(( $(now_epoch) - _tr_ep ))
+		_tr_last="$(ts_display "$(epoch_to_ts "$_tr_ep")"), $(human_age "$_tr_age") ago"
+		_tr_since="; last one finished $_tr_last"
+		if [ "$_tr_min" -gt 0 ] && [ "$_tr_age" -lt "$_tr_min" ]; then
+			msg "no backup asked of $_tr_job: the last one finished $_tr_last [TRIGGER_MIN_AGE=$TRIGGER_MIN_AGE]"
+			return 0
+		fi
+	fi
 	run_traced launchctl kickstart "system/$_tr_job" ||
 		err "could not ask $_tr_job to run a backup (launchctl kickstart)"
-	msg "asked $_tr_job to run a backup now"
+	msg "asked $_tr_job to run a backup now${_tr_since:-; no finished backup recorded}"
 	why "it runs as its own launchd job, so this returns at once and the backup outlives this process"
+}
+
+## When a set's backup last finished, as `backup` saw it succeed: a failed or
+## interrupted run leaves the time of the last good one.
+last_backup_file() { printf '%s.%s\n' "$LAST_BACKUP_RECORD" "$1"; }   # <set>
+
+last_backup_save() {            # <set>
+	now_epoch | atomic_write "$(last_backup_file "$1")" ||
+		warn "could not record this backup in $(last_backup_file "$1") -- $US trigger will ask for another one"
+	return 0
+}
+
+last_backup_epoch() {           # <set> -> epoch; 1 = none recorded
+	_lb=$(cat "$(last_backup_file "$1")" 2>/dev/null) || return 1
+	case "$_lb" in
+		""|*[!0-9]*) return 1 ;;
+	esac
+	printf '%s\n' "$_lb"
 }
 ## <task>@<volume> -- split on the LAST @, so a task name may contain one.
 ## Printed as two tab-separated fields.
@@ -7261,6 +7303,7 @@ cmd_backup() {
 	if [ "$BACKUP_ENGINE" != "timemachine" ]; then
 		backup_ccc start
 		_bk_rc=$?
+		[ "$_bk_rc" = "0" ] && last_backup_save "$BACKUP_SET"
 		backup_run_cmd "POST_BACKUP_CMD" "$POST_BACKUP_CMD"
 		do_post_backup
 		return "$_bk_rc"
@@ -7287,6 +7330,7 @@ cmd_backup() {
 			   _bk_rc=1
 		   else
 			   msg "backup finished [$_bk_raw]"
+			   last_backup_save "$BACKUP_SET"
 			   [ "$NOTIFY_END" = "1" ] && notify "Time Machine backup finished"
 		   fi ;;
 		3) msg "a backup was already running [$_bk_raw]"
@@ -8791,7 +8835,9 @@ MAINTAIN -- these need root + Full Disk Access
   stop    [<SET>]                stop the backup that is running
   trigger [<SET>]                ask that set's job to run one, and return at
                                  once -- it outlives this process, so this is
-                                 what a script or another machine asks for
+                                 what a script or another machine asks for.
+                                 Asks nothing while the set's last finished
+                                 backup is younger than TRIGGER_MIN_AGE
 
   A <SET> is one named backup: what runs it, what it backs up to, when,
   what is done with the disk afterwards, and the commands to run around
@@ -13292,9 +13338,9 @@ t_test_site_conf_gives_the_bases_the_search_and_the_offer() {
 	printf '%s\n' 'DATA_BASE_DIR="/srv/data"' 'LOG_BASE_DIR="/srv/log"' "CONFIG_SEARCH_DIR=\"$_sc_f\"" \
 		"CONFIG_OFFER_DIR=\"$_sc_g\"" 'CONFIG_OFFER_NOTE="linked there by a run"' >"$SITE_CONF"
 	_sc_u=$(id -un)
-	_sc_want="/srv/data/my-tm|/srv/data/$_sc_u/my-tm|/srv/log/$_sc_u/my-tm|/srv/data/my-tm/mount|/srv/data/my-tm/no-eject|/srv/data/my-tm/backup.lock"
+	_sc_want="/srv/data/my-tm|/srv/data/$_sc_u/my-tm|/srv/log/$_sc_u/my-tm|/srv/data/my-tm/mount|/srv/data/my-tm/no-eject|/srv/data/my-tm/backup.lock|/srv/data/my-tm/last-backup"
 	# shellcheck disable=SC2016  # evaluated later, in the subshell that sets them
-	_sc_dirs='printf "%s|%s|%s|%s|%s|%s" "$CACHE_DIR" "$CACHE_DIR_USER" "$LOG_DIR" "$MOUNT_ROOT" "$NO_EJECT_FLAGFILE" "$LOCKFILE"'
+	_sc_dirs='printf "%s|%s|%s|%s|%s|%s|%s" "$CACHE_DIR" "$CACHE_DIR_USER" "$LOG_DIR" "$MOUNT_ROOT" "$NO_EJECT_FLAGFILE" "$LOCKFILE" "$LAST_BACKUP_RECORD"'
 	t_eq "the built-in directories hang off the site's bases" \
 		"$( (read_site; eval "$(awk '/^## DEFAULTS -- all neutral/ {d = 1; next}
 		                              /^## RUNTIME STATE \(never in the config\)/ {d = 0} d' "$T_MYTM")"
@@ -15028,6 +15074,54 @@ t_test_cache_excluded() {
 	return 0
 }
 
+## my-network-change calls `trigger` on every network change at home and
+## leaves the once-a-day limit to my-tm: a backup finished 1 h ago starts none,
+## one 25 h ago does.
+t_test_trigger_once_a_day() {
+	printf '\ntrigger asks for no backup while the last one is younger than TRIGGER_MIN_AGE\n'
+	_to_jd="$T_ROOT/to-jobs"; _to_rec="$T_ROOT/to-last"
+	mkdir -p "$_to_jd"; : >"$_to_jd/$BACKUP_JOB.plist"
+	t_to_run() {                # <TRIGGER_MIN_AGE> -> output; calls.log holds the kickstarts
+		: >"$(t_calls)"
+		( JOBS_DIR="$_to_jd"; LAST_BACKUP_RECORD="$_to_rec"; TRIGGER_MIN_AGE="$1"
+		  cmd_trigger ) 2>&1
+		printf 'rc %s\n' "$?"
+	}
+	t_to_kick() { count_match "launchctl kickstart system/$BACKUP_JOB" <"$(t_calls)"; }
+
+	_to_ep=$(( $(now_epoch) - 3600 ))
+	printf '%s\n' "$_to_ep" >"$_to_rec.timemachine"
+	_to_o=$(t_to_run 1d)
+	t_eq "a backup 1 h ago: no kickstart" "$(t_to_kick)" "0"
+	t_match "and exit 0" "$_to_o" "^rc 0$"
+	t_match "it says so with the time of that backup" "$_to_o" \
+		"no backup asked of $BACKUP_JOB: the last one finished $(ts_display "$(epoch_to_ts "$_to_ep")"), 1h ago \[TRIGGER_MIN_AGE=1d\]"
+
+	printf '%s\n' "$(( $(now_epoch) - 25 * 3600 ))" >"$_to_rec.timemachine"
+	_to_o=$(t_to_run 1d)
+	t_eq "a backup 25 h ago: kickstart" "$(t_to_kick)" "1"
+	t_match "and names the last one's age" "$_to_o" "asked $BACKUP_JOB to run a backup now; last one finished .*, 1d ago"
+
+	printf '%s\n' "$(( $(now_epoch) - 3600 ))" >"$_to_rec.timemachine"
+	t_to_run 0 >/dev/null
+	t_eq "TRIGGER_MIN_AGE 0: no limit" "$(t_to_kick)" "1"
+
+	rm -f "$_to_rec.timemachine"
+	_to_o=$(t_to_run 1d)
+	t_eq "no backup recorded: kickstart" "$(t_to_kick)" "1"
+	t_match "and says none is recorded" "$_to_o" "no finished backup recorded"
+
+	printf 'garbage\n' >"$_to_rec.timemachine"
+	t_to_run 1d >/dev/null
+	t_eq "an unreadable record counts as none" "$(t_to_kick)" "1"
+
+	_to_o=$(t_to_run soon)
+	t_eq "an unparsable TRIGGER_MIN_AGE is an error, not a kickstart" \
+		"$(t_to_kick) $(printf '%s\n' "$_to_o" | count_match "TRIGGER_MIN_AGE is 'soon'")" "0 1"
+
+	rm -f "$_to_rec.timemachine" "$_to_jd/$BACKUP_JOB.plist"; rmdir "$_to_jd"
+}
+
 # shellcheck disable=SC2031  # its own subshells set these on purpose
 t_test_backup_result() {
 	printf '\nThe recorded Time Machine result decides\n'
@@ -15061,22 +15155,30 @@ t_test_backup_result() {
 	# shellcheck disable=SC2030  # the settings are meant to stay in the subshell
 	( is_root() { return 0; }
 	  LOCKFILE="$T_ROOT/tr.lock"; BACKUP_VOLUME="store"; unset BACKUP_VOLUME_RESOLVED
+	  LAST_BACKUP_RECORD="$T_ROOT/tr-last"
 	  POST_BACKUP_DEFAULT="none"; NOTIFY_BEGIN=0; NOTIFY_END=0
 	  cmd_backup start ) >"$T_ROOT/tr.out" 2>&1
 	_tr_o=$(cat "$T_ROOT/tr.out")
 	t_match "a recorded failure is reported as one" "$_tr_o" "recorded a FAILURE"
 	t_match "with both raw values beside it" "$_tr_o" "rc 0, Time Machine RESULT 704"
 	t_eq "and never as finished" "$(printf '%s\n' "$_tr_o" | count_match 'backup finished')" "0"
+	t_eq "nor recorded as the last backup, which trigger reads" \
+		"$(ls "$T_ROOT/tr-last.timemachine" 2>/dev/null)" ""
 
 	## the same run, recorded as a success
 	t_tm_plist 0
 	( is_root() { return 0; }
 	  LOCKFILE="$T_ROOT/tr.lock"; BACKUP_VOLUME="store"; unset BACKUP_VOLUME_RESOLVED
+	  LAST_BACKUP_RECORD="$T_ROOT/tr-last"
 	  POST_BACKUP_DEFAULT="none"; NOTIFY_BEGIN=0; NOTIFY_END=0
 	  cmd_backup start ) >"$T_ROOT/tr.out" 2>&1
 	_tr_o=$(cat "$T_ROOT/tr.out")
 	t_match "RESULT 0 is a finished backup" "$_tr_o" "backup finished"
 	t_match "and says so with the raw values" "$_tr_o" "rc 0, Time Machine RESULT 0"
+	_tr_ep=$(cat "$T_ROOT/tr-last.timemachine" 2>/dev/null)
+	t_eq "and records when it finished, for trigger" \
+		"$([ $(( $(now_epoch) - ${_tr_ep:-0} )) -lt 60 ] && echo recent)" "recent"
+	rm -f "$T_ROOT/tr-last.timemachine"
 
 	## leftovers are named, since they are what the store is refused for
 	_tr_vd="$VOLUMES_DIR"; VOLUMES_DIR="$T_ROOT/vols"
@@ -15676,6 +15778,7 @@ _rt_list() {
 	_rt backup_already_running               && t_test_backup_already_running
 	_rt backup_volume_unmounted              && t_test_backup_volume_unmounted
 	_rt backup_result                        && t_test_backup_result
+	_rt trigger_once_a_day                   && t_test_trigger_once_a_day
 	_rt cache_excluded                       && t_test_cache_excluded
 	_rt config_search_order                  && t_test_config_search_order
 	_rt attach_progress                      && t_test_attach_progress
