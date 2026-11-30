@@ -3036,10 +3036,22 @@ usage_series() {                # <handle>
 ## Growth from the series, and how long the free space lasts at that rate.
 ## Emits: per-day-bytes <TAB> free <TAB> days-left <TAB> span-days <TAB> samples
 ## Nothing at all until the series is long enough to mean something.
+## A change of capacity (used + free) of more than 10% starts a new series,
+## so switching or replacing a volume does not report the switch as growth or
+## thinning, while real-world df jitter on the same volume stays in one series.
 usage_trend() {
 	usage_series "$1" | awk -F'\t' -v minspan="${USAGE_MIN_SPAN:-7200}" '
-		NR == 1 { e0 = $1; u0 = $2 }
-		{ e1 = $1; u1 = $2; free = $3; n++ }
+		NF >= 3 {
+			cap = $2 + $3
+			if (n > 0) {
+				diff = (cap > prev_cap) ? cap - prev_cap : prev_cap - cap
+				mcap = (cap > prev_cap) ? cap : prev_cap
+				if (prev_cap <= 0 || cap <= 0 || diff > mcap * 0.10) n = 0
+			}
+			if (n == 0) { e0 = $1; u0 = $2 }
+			prev_cap = cap
+			e1 = $1; u1 = $2; free = $3; n++
+		}
 		END {
 			if (n < 2) exit 1;
 			span = e1 - e0;
@@ -13412,7 +13424,7 @@ t_test_usage_trend() {
 	## (written in one go: redirecting INTO a file you are also reading
 	## truncates it before the read happens)
 	{
-		printf '1000000\t1000\t5000\t10\t2026-08-01-000000\n'
+		printf '1000000\t1000\t2000\t10\t2026-08-01-000000\n'
 		printf '1864000\t2000\t1000\t20\t2026-08-10-000000\n'
 	} >"$_f"
 	_tr=$(usage_trend trendtest)
@@ -13424,6 +13436,29 @@ t_test_usage_trend() {
 	printf '1000000\t5000\t1000\t10\t2026-08-01-000000\n1864000\t4000\t2000\t9\t2026-08-10-000000\n' >"$_f"
 	_tr=$(usage_trend trendtest)
 	t_eq "shrinking gives no forecast" "$(printf '%s' "$_tr" | cut -f3)" "-1"
+
+	## REGRESSION (macado, 2026-11-30): usage.timemachine.tsv mixed rows from the
+	## 16T smb share (11.3T used) and the 5.5T bundle volume (0.88T used), so
+	## usage_trend read the volume switch as 26.6d of "not growing"
+	{
+		printf '1793742996\t11331116662784\t4669440000000\t38\t2026-11-03-195636\n'
+		printf '1796041236\t11331116662784\t4669440000000\t39\t2026-11-30-122036\n'
+		printf '1796042000\t881838960640\t4587519995904\t40\t2026-11-30-134324\n'
+	} >"$_f"
+	t_eq "volume switch with one new sample yields no trend" \
+		"$(usage_trend trendtest >/dev/null 2>&1 && echo yes || echo no)" "no"
+
+	## once the new volume has its own span, the trend covers only the new series
+	{
+		printf '1793742996\t11331116662784\t4669440000000\t38\t2026-11-03-195636\n'
+		printf '1796041236\t11331116662784\t4669440000000\t39\t2026-11-30-122036\n'
+		printf '1796042000\t881838960640\t4587519995904\t40\t2026-11-30-134324\n'
+		printf '1796128400\t891838960640\t4577519995904\t41\t2026-12-01-134324\n'
+	} >"$_f"
+	_tr=$(usage_trend trendtest)
+	t_eq "after switch, growth is measured on new volume" "$(printf '%s' "$_tr" | cut -f1)" "10000000000"
+	t_eq "after switch, span counts only new volume"     "$(printf '%s' "$_tr" | cut -f4)" "1.0"
+	t_eq "after switch, samples count only new volume"  "$(printf '%s' "$_tr" | cut -f5)" "2"
 	rm -f "$_f"
 }
 

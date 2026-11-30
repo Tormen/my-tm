@@ -1553,7 +1553,9 @@ because backups get missed and extra samples between them say nothing.
 `USAGE_SAMPLE_INTERVAL` is only a slow heartbeat for drift no snapshot change
 explains. Nothing is printed until the series spans long enough to mean
 something, and a store that thins as fast as it grows is reported as such rather
-than given a doomsday date.
+than given a doomsday date. A capacity change (`used + free` shifting by more
+than 10%) starts a new series, so replacing or switching a volume never turns
+the switch itself into a growth or thinning figure.
 
 This is ground truth from `df`, unlike ADDED which is Time Machine's own
 accounting. It still cannot give the exclusive size of one snapshot (above):
