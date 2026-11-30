@@ -1339,17 +1339,40 @@ destinations_scan() {
 	## would hide exactly the case status exists for -- a disk that has not
 	## been backed up to for days. Its conventional path stands in as the label
 	## while it is away; nothing reads that path until it is really mounted.
-	tmutil destinationinfo 2>/dev/null | awk '
+	## A Network destination never has that line: its store is the volume of
+	## the bundle Time Machine attached from the share, when it has.
+	_ds=$(tmutil destinationinfo 2>/dev/null | awk '
 		/^Name +:/        { sub(/^[^:]*: */, ""); name = $0 }
 		/^Kind +:/        { sub(/^[^:]*: */, ""); kind = $0 }
+		/^URL +:/         { sub(/^[^:]*: */, ""); url  = $0 }
 		/^Mount Point +:/ { sub(/^[^:]*: */, ""); mp   = $0 }
 		/^ID +:/          { sub(/^[^:]*: */, ""); id   = $0;
 		                    if (name != "") {
-		                        if (mp == "") mp = "/Volumes/" name;
-		                        printf "%s\t%s\t%s\t%s\n", name, mp, id, kind;
+		                        if (mp == "") mp = "-";
+		                        if (url == "") url = "-";
+		                        if (kind == "") kind = "-";
+		                        if (id == "") id = "-";
+		                        printf "%s\t%s\t%s\t%s\t%s\n", name, mp, id, kind, url;
 		                    }
-		                    name = ""; kind = ""; mp = ""; id = "" }
-	'
+		                    name = ""; kind = ""; mp = ""; id = ""; url = "" }
+	')
+	[ -n "$_ds" ] || return 0
+	## "-" for an empty field: a tab is IFS white space, so read would let an
+	## empty field vanish and shift the rest
+	while IFS="$(printf '\t')" read -r _ds_n _ds_m _ds_i _ds_k _ds_u; do
+		if [ "$_ds_m" = "-" ]; then
+			_ds_m=""
+			[ "$_ds_k" = "Network" ] && [ "$_ds_u" != "-" ] &&
+				_ds_m=$(network_store_mountpoint "$_ds_u")
+			[ -n "$_ds_m" ] || _ds_m="/Volumes/$_ds_n"
+		fi
+		[ "$_ds_i" = "-" ] && _ds_i=""
+		[ "$_ds_k" = "-" ] && _ds_k=""
+		printf '%s\t%s\t%s\t%s\n' "$_ds_n" "$_ds_m" "$_ds_i" "$_ds_k"
+	done <<_EOF
+$_ds
+_EOF
+	return 0
 }
 
 ## all locations: registered + (optionally) autodetected + the `local` pseudo
@@ -2293,6 +2316,22 @@ images_attached() {
 		/"mount-point" =>/ && p != "" && !f { m = $0; sub(/^[^>]*=> /, "", m);
 		                    gsub(/"/, "", m); printf "%s\t%s\n", p, m; f = 1 }'
 	rm -f "$_ia"
+	return 0
+}
+
+## Where a Network destination's store is readable right now, if it is: Time
+## Machine mounts the share (smb://me@host/share is "//me@host/share on <dir>")
+## and attaches the sparsebundle inside it, and the bundle's volume holds the
+## snapshots. tmutil names neither -- a Network destination has no "Mount
+## Point:" line, even mid-backup. Read-only: nothing is mounted or attached here.
+network_store_mountpoint() {
+	_ns_share=$(mount_table | awk -v s="${1#*:}" '
+		index($0, s " on ") == 1 && !f { r = substr($0, length(s) + 5);
+		                                 j = index(r, " ("); print substr(r, 1, j - 1); f = 1 }')
+	[ -n "$_ns_share" ] || return 1
+	_ns_mp=$(images_attached | awk -F'\t' -v d="$_ns_share/" 'index($1, d) == 1 && !f { print $2; f = 1 }')
+	[ -n "$_ns_mp" ] || return 1
+	printf '%s\n' "$_ns_mp"
 	return 0
 }
 
@@ -10113,6 +10152,84 @@ t_test_ejected_destination() {
 
 }
 
+## REGRESSION (macado, 2026-11-30): a Network destination has NO "Mount
+## Point:" line in tmutil destinationinfo, not even mid-backup, so it stood in
+## as /Volumes/timeMachine -- a path that never exists -- and read "not
+## attached" for good: SNAPS -, LAST -, and its snapshots were never listed,
+## while Time Machine had the share and the bundle's volume mounted all along.
+t_test_network_destination() {
+	printf '\nA network destination resolves to the volume inside its bundle\n'
+	_nd_mt="$MOUNT_TABLE_FILE"
+	_nd_stub="$(t_stub_dir)/tmutil"; cp -p "$_nd_stub" "$T_ROOT/tmutil.nd"
+	_nd_share="$T_ROOT/nd/.timemachine/ada/1185FAC9/timeMachine"
+	_nd_vol="$T_ROOT/nd/Backups of macado"
+	mkdir -p "$_nd_share/macado.sparsebundle" "$_nd_vol"
+	: >"$(t_calls)"
+
+	## macado's destinationinfo, as its look step logged it
+	# shellcheck disable=SC2016  # writing a script: its $1 and $@ are the stub's own
+	{
+		printf '#!/bin/sh\n'
+		printf 'if [ "$1" = "destinationinfo" ]; then\n'
+		printf '\tprintf "====\\nName          : timeMachine\\nKind          : Network\\nURL           : smb://me@ada/timeMachine\\nID            : BBF3DE57-A480-41DD-9DEC-33A1B6C66149\\n"\n'
+		printf '\texit 0\n'
+		printf 'fi\n'
+		printf 'exec "%s" "$@"\n' "$T_ROOT/tmutil.nd"
+	} >"$_nd_stub"
+	chmod 0755 "$_nd_stub"
+	## and the bundle Time Machine attached from the share
+	{
+		printf '#!/bin/sh\n'
+		printf 'printf "hdiutil %%s\\n" "$*" >>"%s"\n' "$(t_calls)"
+		# shellcheck disable=SC2016  # writing a script: $1 is the STUB's argument
+		printf 'if [ "$1" = "info" ]; then cat <<XEOF\n'
+		printf '<?xml version="1.0" encoding="UTF-8"?>\n'
+		printf '<plist version="1.0"><dict><key>images</key><array><dict>\n'
+		printf '<key>image-path</key><string>%s/macado.sparsebundle</string>\n' "$_nd_share"
+		printf '<key>system-entities</key><array>\n'
+		printf '<dict><key>dev-entry</key><string>/dev/disk9</string></dict>\n'
+		printf '<dict><key>dev-entry</key><string>/dev/disk9s1</string>\n'
+		printf '<key>mount-point</key><string>%s</string></dict>\n' "$_nd_vol"
+		printf '</array></dict></array></dict></plist>\n'
+		printf 'XEOF\n'
+		printf 'fi\n'
+		printf 'exit 0\n'
+	} >"$(t_stub_dir)/hdiutil"
+	chmod 0755 "$(t_stub_dir)/hdiutil"
+	MOUNT_TABLE_FILE="$T_ROOT/nd.table"
+	{
+		printf '//me@ada/timeMachine on %s (smbfs, nodev, nosuid, nobrowse)\n' "$_nd_share"
+		printf '/dev/disk9s1 on %s (apfs, local, nodev, nosuid, journaled, nobrowse)\n' "$_nd_vol"
+	} >"$MOUNT_TABLE_FILE"
+
+	_nd_d=$(destinations_scan)
+	t_eq "it resolves to the volume inside its attached bundle" \
+		"$(printf '%s\n' "$_nd_d" | awk -F'\t' '$1 == "timeMachine" {print $2}')" "$_nd_vol"
+	t_eq "and keeps its destination ID" \
+		"$(printf '%s\n' "$_nd_d" | awk -F'\t' '$1 == "timeMachine" {print $3}')" \
+		"BBF3DE57-A480-41DD-9DEC-33A1B6C66149"
+	locations_run_cache_drop
+	t_eq "the location is that volume" \
+		"$(locations_all | awk -F'\t' '$1 == "timemachine" {print $2}')" "$_nd_vol"
+	t_eq "so its snapshots are listed" "$(snap_names timemachine | count_lines)" "2"
+	t_eq "and nothing was attached for it" "$(grep -c 'hdiutil attach' "$(t_calls)")" "0"
+
+	## the share mounted, the bundle not attached: no volume to read yet
+	printf '//me@ada/timeMachine on %s (smbfs, nodev, nosuid, nobrowse)\n' "$_nd_share" >"$MOUNT_TABLE_FILE"
+	rm -f "$(t_stub_dir)/hdiutil"
+	t_eq "with the bundle not attached it stands in by its name" \
+		"$(destinations_scan | awk -F'\t' '$1 == "timeMachine" {print $2}')" "/Volumes/timeMachine"
+	## nothing mounted at all
+	: >"$MOUNT_TABLE_FILE"
+	t_eq "with the share not mounted it stands in by its name" \
+		"$(destinations_scan | awk -F'\t' '$1 == "timeMachine" {print $2}')" "/Volumes/timeMachine"
+
+	mv -f "$T_ROOT/tmutil.nd" "$_nd_stub"
+	MOUNT_TABLE_FILE="$_nd_mt"
+	locations_run_cache_drop
+	return 0
+}
+
 ## REGRESSION: a local snapshot IS the volume root. my-tm used to mount it one
 ## level up and then look for <mnt>/Data/..., a path that cannot exist -- so
 ## every file in every local snapshot came back "absent". Silently wrong
@@ -15597,6 +15714,7 @@ _rt_list() {
 	_rt job_guidance                         && t_test_job_guidance
 	_rt detection_dedup                      && t_test_detection_dedup
 	_rt ejected_destination                  && t_test_ejected_destination
+	_rt network_destination                  && t_test_network_destination
 	_rt auto_mount_destinations              && t_test_auto_mount_destinations
 	_rt verify_reports                       && t_test_verify_reports
 	_rt locate_toolchain                     && t_test_locate_toolchain

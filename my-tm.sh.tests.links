@@ -26,3 +26,5 @@ _rt_function	the suite: run_list_is_complete	the function --list gives per title
 _rt_list_all	the suite: run_list_is_complete	the whole run list, for --list held to the source
 _rt_list_all	titles_run_exactly_those	the titles a run may name
 images_attached	image_orphan_adoption	an attached image found through image_mountpoint
+images_attached	network_destination	the bundle attached from the share, through destinations_scan
+network_store_mountpoint	network_destination	macado's Network destination, through destinations_scan
