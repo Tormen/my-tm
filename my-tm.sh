@@ -36,8 +36,8 @@ US="${US%.sh}"
 ## tag>-<commits since it>-g<short sha>); both are written by '--stamp-version'
 ## so the ROOT-OWNED COPY the daemons run -- which has no git beside it -- can
 ## still say which release it is and whether it is one.
-MY_TM_VERSION="0.9.1"
-SCRIPT_COMMIT="69e857c"
+MY_TM_VERSION="0.9.2"
+SCRIPT_COMMIT="4e60b0b"
 SCRIPT_RELEASE="v0.9.1-143-g69e857c"
 
 ## The first 12 hex of this file's own SHA-256: the value that identifies the
