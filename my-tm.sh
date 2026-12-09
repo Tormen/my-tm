@@ -26,7 +26,10 @@ fi
 ## whether the group can reach them.
 umask 027
 
+## the command's name, never the source file's: my-tm.sh is deployed as my-tm,
+## and --version and every hint must name what the user types
 US="${0##*/}"
+US="${US%.sh}"
 ## MY_TM_VERSION names the release these bytes are BASED on -- only a release
 ## commit sets it. SCRIPT_COMMIT is the commit this file was released from and
 ## SCRIPT_RELEASE what 'git describe --tags --long' said then (<nearest
@@ -15399,6 +15402,13 @@ t_test_version_output() {
 		"$(printf '%s\n' "$_lout" | sed -n '2p')" "  $T_ROOT/vglobal/bin/my-tm"
 	t_eq "and its own date, not the symlink's" \
 		"$(printf '%s\n' "$_lout" | sed -n '3p')" "  2026-11-30 13:19"
+	## the source is my-tm.sh, its deployed copy my-tm: both must name the
+	## command my-tm, or my-rollout release cannot match the source to the copy
+	cp "$T_MYTM" "$T_ROOT/vglobal/bin/my-tm.sh"
+	chmod +x "$T_ROOT/vglobal/bin/my-tm.sh"
+	_sout=$( MY_TM_CONFIG="$T_ROOT/version.conf" "$T_ROOT/vglobal/bin/my-tm.sh" --version 2>/dev/null )
+	t_eq "run as my-tm.sh: names the command my-tm" \
+		"$(printf '%s\n' "$_sout" | sed -n '1s/ .*//p')" "my-tm"
 	rm -rf "$T_ROOT/vbin" "$T_ROOT/vglobal"
 }
 
