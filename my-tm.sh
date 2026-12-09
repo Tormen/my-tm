@@ -285,7 +285,7 @@ EJECT_RETRIES=10
 EJECT_WAIT=5
 LSOF_TIMEOUT=10
 JOBS_RUN_WITH_FULL_DISK_ACCESS=0
-JOBS_LAUNCHER="/usr/local/sbin/my-tm-launcher"
+JOBS_LAUNCHER="/Library/PrivilegedHelperTools/my-fda-my-tm"
 FDA_CMD="my-fda"
 LITTLE_SNITCH="my-little-snitch"
 
@@ -630,14 +630,15 @@ POST_BACKUP_CMD_DEFAULT=""      # run after it, BEFORE POST_BACKUP parks
 JOBS_RUN_WITH_FULL_DISK_ACCESS=0 # 1: the jobs run my-tm through JOBS_LAUNCHER,
                                 # which holds Full Disk Access once it is added in
                                 # System Settings > Privacy & Security > Full Disk
-                                # Access. --install builds it (needs clang and
-                                # codesign) and prints that step. The jobs need the
-                                # access to look inside network volumes and for
-                                # HEALTH_VERIFY checksums.
-JOBS_LAUNCHER="/usr/local/sbin/my-tm-launcher"  # where --install puts it; root:TM_GROUP 0740
-FDA_CMD="my-fda"                # grants a new launcher Full Disk Access: --install
+                                # Access. --install has FDA_CMD create it, and
+                                # without FDA_CMD drops this to 0 for its run. The
+                                # jobs need the access to look inside network
+                                # volumes and for HEALTH_VERIFY checksums.
+JOBS_LAUNCHER="/Library/PrivilegedHelperTools/my-fda-my-tm"  # my-fda's my-fda-<NAME>
+FDA_CMD="my-fda"                # creates the launcher (`<FDA_CMD> create my-tm
+                                # <my-tm>`) and grants it Full Disk Access: --install
                                 # runs `<FDA_CMD> add` when someone is at the
-                                # terminal; "" or not found = it prints the step
+                                # terminal, else it prints the step
 LITTLE_SNITCH="my-little-snitch" # writes the Little Snitch rules the jobs need
                                 # (macOS): they reach the ssh locations as root,
                                 # with nobody at the screen to answer an alert.
@@ -1047,37 +1048,6 @@ path_is_user_writable() {
 		[ "$_p" = "/" ] && return 1
 		_p=$(dirname "$_p")
 	done
-}
-
-## git_commit_write <path> <why>  -- commit PATH where it lives, if that is a
-## git work tree. A file this tool wrote into a tracked tree is this tool's to
-## commit: JOBS_LAUNCHER can sit in one (a machine points it at a directory
-## that travels between hosts), and a change nobody committed there has no
-## author and no reason -- it only blocks whoever maintains that tree next.
-## Whoever finds it later cannot tell a tool's write from a hand edit and must
-## stop; my-tm can, so it says so here instead.
-##
-## Silent when there is no repository, or nothing of PATH to commit, so a
-## re-install that rebuilt nothing says nothing. Never fatal: the file is in
-## place and the jobs run either way, so a commit that cannot be made is a
-## warning that names the command, not a failed install. Commits only PATH --
-## a pathspec, so a neighbour's work in the same tree is never swept in -- and
-## does not push: publishing that tree belongs to whoever owns it.
-git_commit_write() {    # <path> <why>
-	_gcw_p="$1"; _gcw_why="$2"
-	_gcw_d=$(dirname "$_gcw_p")
-	[ -d "$_gcw_d" ] || return 0
-	_gcw_top=$(git -C "$_gcw_d" rev-parse --show-toplevel 2>/dev/null) || return 0
-	[ -n "$_gcw_top" ] || return 0
-	[ -n "$(git -C "$_gcw_top" status --porcelain -- "$_gcw_p" 2>/dev/null)" ] || return 0
-
-	if run_traced git -C "$_gcw_top" add -- "$_gcw_p" &&
-	   run_traced git -C "$_gcw_top" commit -q -m "$US: $_gcw_why" -- "$_gcw_p"; then
-		msg "committed $_gcw_p in $_gcw_top -- $_gcw_why"
-		return 0
-	fi
-	warn "$_gcw_p is written but NOT committed in $_gcw_top -- it will stop anything that needs that tree clean. As root: git -C $_gcw_top commit -m \"$US: $_gcw_why\" -- $_gcw_p"
-	return 1
 }
 
 #############################################################################
@@ -7724,235 +7694,84 @@ plist_schedule() {
 	return 0
 }
 
-## write_job <label> <schedule> <arg>...
-## The launcher's C source, carried INSIDE my-tm: the installed copy has no
-## source tree beside it and must not know where one lives. The project's
-## my-tm-launcher.c holds the same bytes, and the suite fails if they differ.
-launcher_source() {
-	cat <<'_LAUNCHER_C_EOF'
-/*
- * my-tm-launcher -- runs ONE program, fixed when this file is compiled, with
- * the arguments it was given, and nothing else.
- *
- * It exists to hold macOS Full Disk Access for my-tm's LaunchDaemons. macOS
- * grants that access per program; the jobs would otherwise run /bin/dash,
- * and a grant on /bin/dash would cover every dash script on the Mac.
- *
- * Built by `my-tm --install` when JOBS_RUN_WITH_FULL_DISK_ACCESS=1: compiled,
- * then ad-hoc signed. The program path and the hash of this source are
- * compiled in, never written here:
- *     -DMY_TM_PATH='"/path/to/my-tm"' -DLAUNCHER_SOURCE_HASH='"<md5>"'
- * macOS ties the grant to that exact build, so a rebuild needs granting again.
- */
-#include <stdio.h>
-#include <string.h>
-#include <unistd.h>
-
-#ifndef MY_TM_PATH
-#error "build with -DMY_TM_PATH='\"/path/to/my-tm\"'"
-#endif
-#ifndef LAUNCHER_SOURCE_HASH
-#define LAUNCHER_SOURCE_HASH "unknown"
-#endif
-/*
- * The uid allowed to run my-tm through this launcher, compiled in like the
- * path -- 0 everywhere it is installed. my-tm's suite builds a launcher with
- * its own uid here, so it can still exercise the argument pass-through that
- * the guard protects; `my-tm --install` never passes it.
- */
-#ifndef MY_TM_RUN_UID
-#define MY_TM_RUN_UID 0
-#endif
-
-static void explain(FILE *out)
-{
-	fprintf(out,
-	    "usage: my-tm-launcher [--help] [--version] <MY-TM-ARGUMENTS>\n"
-	    "\n"
-	    "Runs %s with the arguments given, and nothing else.\n"
-	    "It holds Full Disk Access for the my-tm LaunchDaemons, so the jobs can\n"
-	    "look inside network volumes and verify backups. That access is granted in\n"
-	    "System Settings > Privacy & Security > Full Disk Access.\n"
-	    "Runs ONLY as root, started by launchd: it passes every argument on, and\n"
-	    "my-tm reads the file named by --config as shell, so running it as anyone\n"
-	    "else would hand that access to them. --help and --version are open to all.\n"
-	    "Built and installed by `my-tm --install` (JOBS_RUN_WITH_FULL_DISK_ACCESS=1).\n",
-	    MY_TM_PATH);
-}
-
-int main(int argc, char *argv[])
-{
-	if (argc == 1) {
-		explain(stderr);
-		return 64;
-	}
-	if (argc == 2 && strcmp(argv[1], "--help") == 0) {
-		explain(stdout);
-		return 0;
-	}
-	if (argc == 2 && strcmp(argv[1], "--version") == 0) {
-		printf("my-tm-launcher (runs %s, source %s)\n", MY_TM_PATH, LAUNCHER_SOURCE_HASH);
-		return 0;
-	}
-	/*
-	 * ROOT ONLY, past this point. The two answers above run no my-tm and use
-	 * no grant, so anyone who can read this file may ask them -- comparing a
-	 * deployed --version against a source is the documented way to spot a
-	 * stale launcher. Running my-tm is different: every argument and the
-	 * whole environment go through, my-tm reads the file named by --config
-	 * (and $MY_TM_CONFIG) AS SHELL, and a launchd-started launcher is the one
-	 * case where this program's Full Disk Access counts. Without this check,
-	 * anyone who may execute the file can have launchd run their own shell
-	 * code with that access. The file is root:<group> 0750, so that is its
-	 * group -- a capability the group does not otherwise hold.
-	 */
-	if (getuid() != (uid_t)MY_TM_RUN_UID) {
-		fprintf(stderr,
-		    " !!! my-tm-launcher: runs only as uid %d, started by launchd -- not as uid %d\n"
-		    "     (it holds Full Disk Access, which --help explains cannot be shared)\n",
-		    (int)MY_TM_RUN_UID, (int)getuid());
-		return 77;
-	}
-	argv[0] = (char *)MY_TM_PATH;
-	execv(MY_TM_PATH, argv);
-	perror("my-tm-launcher: cannot run " MY_TM_PATH);
-	return 126;
-}
-_LAUNCHER_C_EOF
-}
-
-## md5 of that source -- what the launcher's --version reports, so a stale
-## build is recognisable.
-launcher_source_hash() {
-	_lh_f=$(tmp_file lsrc) || return 1
-	launcher_source >"$_lh_f"
-	md5_file "$_lh_f"
-	rm -f "$_lh_f"
-}
-
-## Build the launcher for MY-TM-PATH into OUT: compile with that path and the
-## source hash baked in, then ad-hoc sign it as my-tm-launcher. OUT is written
-## only when both steps succeed. The path is pasted into a compiler define, so
-## a quote or backslash in it would inject code: such a path is refused.
-launcher_build() {
-	_lb_bin="$1"; _lb_out="$2"
-	case "$_lb_bin" in
-		/*) : ;;
-		*) warn "the launcher needs an absolute my-tm path, not '$_lb_bin'"; return 1 ;;
+## The name my-fda knows a launcher by: JOBS_LAUNCHER is my-fda's
+## .../my-fda-<NAME>. 1 for any other shape -- the launcher an older my-tm
+## built for itself among them.
+launcher_name() { # <launcher path>
+	case "${1##*/}" in
+		my-fda-?*) printf '%s\n' "${1##*/my-fda-}" ;;
+		*) return 1 ;;
 	esac
-	case "$_lb_bin" in
-		*'"'*|*\\*) warn "cannot build the launcher for a path with a quote or backslash: $_lb_bin"; return 1 ;;
-	esac
-	for _lb_tool in clang codesign; do
-		command -v "$_lb_tool" >/dev/null 2>&1 ||
-			{ warn "cannot build the launcher: $_lb_tool is not installed"; return 1; }
-	done
-	_lb_dir=$(tmp_dir launcher) || return 1
-	launcher_source >"$_lb_dir/my-tm-launcher.c"
-	_lb_hash=$(md5_file "$_lb_dir/my-tm-launcher.c")
-	if ! run_traced clang -Wall -Wextra -Werror -O2 \
-			-DMY_TM_PATH="\"$_lb_bin\"" -DLAUNCHER_SOURCE_HASH="\"$_lb_hash\"" \
-			-DMY_TM_RUN_UID="${LAUNCHER_RUN_UID:-0}" \
-			-o "$_lb_dir/my-tm-launcher" "$_lb_dir/my-tm-launcher.c" >"$_lb_dir/build.log" 2>&1; then
-		warn "the launcher did not compile:"
-		sed 's/^/     /' "$_lb_dir/build.log" >&2
-		rm -rf "$_lb_dir"
-		return 1
-	fi
-	if ! run_traced codesign -s - -f -i my-tm-launcher "$_lb_dir/my-tm-launcher" >"$_lb_dir/sign.log" 2>&1; then
-		warn "the launcher could not be signed:"
-		sed 's/^/     /' "$_lb_dir/sign.log" >&2
-		rm -rf "$_lb_dir"
-		return 1
-	fi
-	mv -f "$_lb_dir/my-tm-launcher" "$_lb_out" || { rm -rf "$_lb_dir"; return 1; }
-	rm -rf "$_lb_dir"
-	return 0
-}
-
-## Is the launcher at LAUNCHER the one --install would build for MY-TM-PATH
-## today? Judged by what it REPORTS -- the program it runs and the hash of its
-## source -- not by file dates, which say nothing about either.
-launcher_is_current() {
-	[ -x "$1" ] || return 1
-	[ "$("$1" --version 2>/dev/null)" = "my-tm-launcher (runs $2, source $(launcher_source_hash))" ]
-}
-
-## Is PATH -rwxr-x--- and owned OWNER:GROUP? The launcher's shape: the
-## screen's user, in the group, must READ it -- System Settings runs as that
-## user and cannot add to Full Disk Access a file it cannot read.
-## 0740, root:<the cache's group>: the group READS the launcher, which System
-## Settings needs to add it to Full Disk Access, and does not run it. Both
-## halves of that matter, and neither is the whole protection:
-##   - the MODE is the narrow one, and it is not my-tm's alone to hold --
-##     /LINKS/local/sbin is under a recursive 750 (my-fix-permissions 00117),
-##     which claimed this file until that tool added a path rule mirroring
-##     0740 (00116, 2026-11-05). A path rule beats a recursive one there, so
-##     the two agree now; before that each run of either undid the other.
-##   - the GUARD is the durable one: the launcher refuses any uid but the one
-##     compiled into it, which is 0 wherever it is installed. That holds
-##     whatever the mode says and whatever a future recursive rule claims,
-##     and it is what my-fda's launchers have always done.
-launcher_perms_ok() { # <path> <owner:group>
-	# shellcheck disable=SC2012  # the mode, owner and group columns only
-	[ "$(ls -ld "$1" | cut -c1-10) $(ls -ld "$1" | awk '{ print $3 ":" $4 }')" = "-rwxr----- $2" ]
 }
 
 ## Is someone at this terminal? (a remote --install over ssh is not; a
 ## function, so the suite can answer it)
 at_terminal() { [ -t 0 ] && [ -t 1 ]; }
 
-## Hand a NEW launcher to FDA_CMD (my-fda) for its Full Disk Access grant:
-## the previous build's grant goes first -- macOS keeps it listed under the
-## same path, by the REAL path, and `add` would answer "already granted" --
-## then `add` opens the pane, shows the launcher to drag in and checks it.
-## 1 when that cannot happen here: no FDA_CMD, or nobody at the terminal.
-fda_add() { # <launcher>
-	_fa_c=$(command -v "$FDA_CMD" 2>/dev/null) || return 1
-	at_terminal || return 1
-	_fa_r="$(cd -P "$(dirname "$1")" 2>/dev/null && pwd)/$(basename "$1")"
-	_fa_ids=$("$_fa_c" list 2>/dev/null | grep -F "$_fa_r" | cut -f 1)
-	if [ -n "$_fa_ids" ]; then
-		printf '%s\n' "$_fa_ids" | run_traced "$_fa_c" remove go || return 1
+## Have my-fda's launcher at LAUNCHER run MY-TM-PATH. my-fda builds, signs
+## and installs it (root:wheel 755, refusing any uid but root) and holds its
+## grant; my-tm only asks. One that exists is never rebuilt here: a rebuild
+## is a new program to macOS and loses the grant, so one that runs another
+## program is not used, and the commands that rebuild it are printed.
+## 1 when the jobs cannot run through it: no FDA_CMD, my-fda failed, or the
+## launcher runs another program.
+launcher_install() { # <launcher> <my-tm path>
+	_li_path="$1"; _li_bin="$2"
+	_li_name=$(launcher_name "$_li_path") ||
+		{ warn "JOBS_LAUNCHER=$_li_path is not a my-fda launcher (.../my-fda-<NAME>)"; return 1; }
+	_li_c=$(command -v "$FDA_CMD" 2>/dev/null) ||
+		{ warn "JOBS_RUN_WITH_FULL_DISK_ACCESS=1, but $FDA_CMD is not here (FDA_CMD) -- it creates the launcher"; return 1; }
+	if [ ! -e "$_li_path" ]; then
+		run_traced "$_li_c" create "$_li_name" "$_li_bin" ||
+			{ warn "$FDA_CMD create $_li_name $_li_bin failed -- no launcher"; return 1; }
+		[ -x "$_li_path" ] ||
+			{ warn "$FDA_CMD created no $_li_path -- JOBS_LAUNCHER must name where it puts my-fda-$_li_name"; return 1; }
+		why "a new launcher is a new program to macOS: it needs its own grant"
 	fi
-	run_traced "$_fa_c" add "$1"
-}
-
-## Put a launcher for MY-TM-PATH at LAUNCHER, owned root:GROUP 0740, unless
-## the one there is current -- then only its owner and mode are put right
-## (an older install made it root:wheel 0700). Built beside its destination,
-## then moved into place, so a failed build never leaves a half-made launcher
-## where the jobs look.
-launcher_install() {
-	_li_path="$1"; _li_bin="$2"; _li_grp="$3"
-	if launcher_is_current "$_li_path" "$_li_bin"; then
-		if ! launcher_perms_ok "$_li_path" "root:$_li_grp"; then
-			# shellcheck disable=SC2012  # the mode, owner and group columns only
-			_li_was=$(ls -ld "$_li_path" | awk '{ print substr($1, 1, 10) " " $3 ":" $4 }')
-			if ! run_traced chown "root:$_li_grp" "$_li_path" || ! run_traced chmod 0740 "$_li_path"; then
-				warn "could not make the launcher $_li_path root:$_li_grp 0740"
-				return 1
-			fi
-			msg "launcher:   $_li_path made root:$_li_grp 0740 (was $_li_was) -- the group reads it to add it to Full Disk Access, and does not run it"
-		fi
-		minor "launcher:   $_li_path is current"
+	_li_e=$(tmp_file fda) || return 1
+	_li_row=$("$_li_c" status "$_li_name" 2>"$_li_e"); _li_rc=$?
+	if [ "$_li_rc" != "0" ]; then
+		warn "$FDA_CMD status $_li_name failed [$_li_rc], the launcher is used as it is: $(cat "$_li_e")"
 		return 0
 	fi
-	need_dir "$(dirname "$_li_path")" || { warn "cannot create $(dirname "$_li_path")"; return 1; }
-	_li_new="$(dirname "$_li_path")/.my-tm-launcher.new.$$"
-	launcher_build "$_li_bin" "$_li_new" || return 1
-	if ! run_traced chown "root:$_li_grp" "$_li_new" || ! run_traced chmod 0740 "$_li_new" ||
-	   ! run_traced mv -f "$_li_new" "$_li_path"; then
-		rm -f "$_li_new"
-		warn "could not install the launcher at $_li_path"
-		return 1
-	fi
-	msg "built the launcher $_li_path"
-	why "a rebuilt launcher is a new program to macOS -- an earlier grant does not carry over"
-	git_commit_write "$_li_path" "--install built the launcher the jobs run through"
-	fda_add "$_li_path" \
-		|| todo "grant it Full Disk Access: System Settings > Privacy & Security > Full Disk Access > add $_li_path${FDA_CMD:+ (or: $FDA_CMD add $_li_path)}"
+	minor "launcher:   $_li_row"
+	case "$_li_row" in
+		"$_li_name  $_li_bin  "*) : ;;
+		*) warn "$_li_path runs another program than $_li_bin -- to rebuild it: $FDA_CMD destroy $_li_name go, then my-tm --install go, then grant it again"
+		   return 1 ;;
+	esac
+	case "$_li_row" in
+		*"  grant none  "*)	# nobody here to drag it in, or my-fda add failed: a TODO
+			if ! { at_terminal && run_traced "$_li_c" add "$_li_path"; }; then
+				todo "grant it Full Disk Access: $FDA_CMD add $_li_path, at the Mac's screen"
+			fi ;;
+	esac
 	return 0
+}
+
+## The program the jobs run, into JOB_PROGRAM: my-fda's launcher when the
+## jobs run with Full Disk Access and it can be had, else my-tm itself -- and
+## then JOBS_RUN_WITH_FULL_DISK_ACCESS is 0 for the rest of this run, so
+## nothing after it counts on the access.
+job_program_install() {
+	JOB_PROGRAM="$MY_TM_BIN"
+	[ "$JOBS_RUN_WITH_FULL_DISK_ACCESS" = "1" ] || return 0
+	if launcher_install "$JOBS_LAUNCHER" "$MY_TM_BIN"; then
+		JOB_PROGRAM="$JOBS_LAUNCHER"
+		return 0
+	fi
+	JOBS_RUN_WITH_FULL_DISK_ACCESS=0
+	why "JOBS_RUN_WITH_FULL_DISK_ACCESS dropped to 0 for this run: the jobs run my-tm without the grant, and what needs it reports as refused"
+}
+
+## What --uninstall does to the launcher: my-fda deletes it with its grant.
+## A launcher of another shape, or no FDA_CMD here, gets the step printed.
+launcher_uninstall() { # <launcher>
+	_lu_name=$(launcher_name "$1") ||
+		{ todo "remove $1 and its Full Disk Access entry: it is no my-fda launcher"; return 1; }
+	command -v "$FDA_CMD" >/dev/null 2>&1 ||
+		{ todo "remove the launcher and its grant: $FDA_CMD destroy $_lu_name go"; return 1; }
+	run_traced "$FDA_CMD" destroy "$_lu_name" go
 }
 
 ## How the jobs will reach the stores, as --install shows it. A function, so
@@ -8073,6 +7892,7 @@ same_plist() {
 		[ "$(grep -v '^<!-- installed by ' "$1")" = "$(grep -v '^<!-- installed by ' "$2")" ]
 }
 
+## write_job <label> <schedule> <arg>...
 write_job() {
 	_label="$1"; _sched="$2"; shift 2
 	_prog="${JOB_PROGRAM:-$MY_TM_BIN}"
@@ -8244,6 +8064,11 @@ cmd_install() {
 	if [ "$JOBS_RUN_WITH_FULL_DISK_ACCESS" = "1" ] && path_is_user_writable "$(dirname "$JOBS_LAUNCHER")"; then
 		err "$(dirname "$JOBS_LAUNCHER") is inside a group- or world-writable tree -- JOBS_LAUNCHER must sit where only root can write."
 	fi
+	## my-fda creates the launcher, so JOBS_LAUNCHER names one of its own --
+	## a path from an older my-tm, which built its own, is stopped here
+	if [ "$JOBS_RUN_WITH_FULL_DISK_ACCESS" = "1" ] && ! launcher_name "$JOBS_LAUNCHER" >/dev/null; then
+		err "JOBS_LAUNCHER=$JOBS_LAUNCHER is not a my-fda launcher -- my-fda creates it as /Library/PrivilegedHelperTools/my-fda-my-tm, the default: set that, or drop the line"
+	fi
 
 	[ "$_go" = "1" ] || return 0
 
@@ -8291,16 +8116,8 @@ cmd_install() {
 		minor "synthetic entries only appear after a reboot; until then my-tm uses $MOUNT_ROOT"
 	fi
 
-	## 3. the launcher, when the jobs are to run with Full Disk Access; if it
-	## cannot be built, the jobs run my-tm directly and that is said
-	JOB_PROGRAM="$MY_TM_BIN"
-	if [ "$JOBS_RUN_WITH_FULL_DISK_ACCESS" = "1" ]; then
-		if launcher_install "$JOBS_LAUNCHER" "$MY_TM_BIN" "$_group"; then
-			JOB_PROGRAM="$JOBS_LAUNCHER"
-		else
-			warn "the jobs run my-tm directly, without Full Disk Access"
-		fi
-	fi
+	## 3. the launcher, when the jobs are to run with Full Disk Access
+	job_program_install
 	## before the jobs are loaded: one that starts at once must find its rule
 	snitch_write
 
@@ -8482,15 +8299,10 @@ cmd_uninstall() {
 	minor "keeps:     $CACHE_DIR (asked about separately -- the index is expensive)"
 	minor "exclusion: $CACHE_DIR goes back into Time Machine's backups"
 	[ -e "$JOBS_LAUNCHER" ] &&
-		minor "launcher:  $JOBS_LAUNCHER (its Full Disk Access entry stays in System Settings -- remove it there)"
+		minor "launcher:  $JOBS_LAUNCHER and its Full Disk Access grant, by $FDA_CMD destroy"
 	[ "$_go" = "1" ] || return 0
 
-	if [ -e "$JOBS_LAUNCHER" ]; then
-		if run_traced rm -f "$JOBS_LAUNCHER"; then
-			msg "removed the launcher $JOBS_LAUNCHER"
-			git_commit_write "$JOBS_LAUNCHER" "--uninstall removed the launcher"
-		fi
-	fi
+	[ -e "$JOBS_LAUNCHER" ] && launcher_uninstall "$JOBS_LAUNCHER"
 
 	for _j in "$MAINT_JOB" "$HEALTH_JOB" $(backup_jobs_all); do
 		_pl="$JOBS_DIR/$_j.plist"
@@ -8873,9 +8685,9 @@ INSTALL & SET UP
                                  Access locally and on each configured ssh host;
                                  <SSH-HOST> does just that one, all if omitted.
                                  The jobs get Full Disk Access only with
-                                 JOBS_RUN_WITH_FULL_DISK_ACCESS=1 -- through a
-                                 launcher --install builds, granted once in
-                                 System Settings. A command says so where that
+                                 JOBS_RUN_WITH_FULL_DISK_ACCESS=1 -- through the
+                                 launcher my-fda creates, granted by my-fda add.
+                                 A command says so where that
                                  changed what it did. With LITTLE_SNITCH it
                                  also allows, in Little Snitch, any program
                                  via ssh to any host on each ssh location's
@@ -11373,10 +11185,10 @@ t_test_attention_todo() {
 		"[$C_RED][$C_OFF]" "[][]"
 
 	## and --install uses it for the one step ssh can never take -- when my-fda
-	## cannot do it. Anchored on the CALL, the fallback after fda_add, so these
+	## cannot do it. Anchored on the CALL, the fallback after `my-fda add`, so these
 	## very lines cannot match themselves.
 	t_eq "the Full Disk Access grant is a TODO, not a note" \
-		"$(grep -c '^		|| todo "grant it Full Disk Access' "$T_MYTM")" "1"
+		"$(grep -c '^				todo "grant it Full Disk Access' "$T_MYTM")" "1"
 	t_eq "and no longer a plain note" \
 		"$(grep -c '^	note "grant it Full Disk Access' "$T_MYTM")" "0"
 }
@@ -14321,10 +14133,14 @@ t_test_job_guidance() {
 	MOUNT_TABLE_FILE="$_jg_tf"; JOBS_RUN_WITH_FULL_DISK_ACCESS="$_jg_a"
 }
 
+## --install asks my-fda for the launcher; it builds none of its own. my-fda
+## is a stub here that logs what it was asked and answers `status` from a
+## file, so each case checks what my-tm ASKED, not what a real my-fda did.
 t_test_install_launcher() {
-	printf '\n--install and the Full Disk Access launcher\n'
-	_il_a="$JOBS_RUN_WITH_FULL_DISK_ACCESS"
-	_il_l="$JOBS_LAUNCHER"; JOBS_LAUNCHER="/usr/local/sbin/my-tm-launcher"
+	printf '\n--install and the Full Disk Access launcher, by my-fda\n'
+	_il_a="$JOBS_RUN_WITH_FULL_DISK_ACCESS"; _il_l="$JOBS_LAUNCHER"; _il_f="$FDA_CMD"
+	_il_bin="${MY_TM_BIN:-}"; _il_prog="${JOB_PROGRAM:-}"; _il_log="${LOG_DIR_ROOT:-}"
+	JOBS_LAUNCHER="/Library/PrivilegedHelperTools/my-fda-my-tm"
 	JOBS_RUN_WITH_FULL_DISK_ACCESS=0
 	t_eq "without the access, the plan says so" \
 		"$(install_access_plan 2>&1 | count_match 'JOBS_RUN_WITH_FULL_DISK_ACCESS=0 -- the jobs run my-tm directly')" "1"
@@ -14332,17 +14148,16 @@ t_test_install_launcher() {
 		"$( ( VRB=1; install_access_plan ) 2>&1 )" "cannot read a store on a network volume"
 	JOBS_RUN_WITH_FULL_DISK_ACCESS=1
 	t_match "with access on, the plan names the launcher" \
-		"$(install_access_plan 2>&1)" "run through /usr/local/sbin/my-tm-launcher"
+		"$(install_access_plan 2>&1)" "run through /Library/PrivilegedHelperTools/my-fda-my-tm"
 	t_eq "and then says nothing about what it cannot do" \
 		"$(install_access_plan 2>&1 | count_match 'cannot')" "0"
 
-	_il_bin="${MY_TM_BIN:-}"; _il_prog="${JOB_PROGRAM:-}"; _il_log="${LOG_DIR_ROOT:-}"
 	MY_TM_BIN="/usr/local/sbin/my-tm"; LOG_DIR_ROOT="$T_ROOT/logs"
-	JOB_PROGRAM="/usr/local/sbin/my-tm-launcher"
+	JOB_PROGRAM="$JOBS_LAUNCHER"
 	job_plist test.launcher.job 120s --maintenance >"$T_ROOT/lj.plist"
 	t_eq "the job plist runs the launcher, my-tm's arguments after it" \
 		"$(plutil -extract ProgramArguments.0 raw -o - "$T_ROOT/lj.plist") $(plutil -extract ProgramArguments.1 raw -o - "$T_ROOT/lj.plist")" \
-		"/usr/local/sbin/my-tm-launcher --maintenance"
+		"/Library/PrivilegedHelperTools/my-fda-my-tm --maintenance"
 	JOB_PROGRAM=""
 	job_plist test.launcher.job 120s --maintenance >"$T_ROOT/lj.plist"
 	t_eq "without it, my-tm itself" \
@@ -14353,97 +14168,102 @@ t_test_install_launcher() {
 	# shellcheck disable=SC2016  # the literal source text is matched, not a variable
 	t_eq "--install refuses a launcher directory others can write" \
 		"$(printf '%s\n' "$_il_body" | count_match 'path_is_user_writable "$(dirname "$JOBS_LAUNCHER")"')" "1"
-	# shellcheck disable=SC2016  # the literal source text is matched, not a variable
-	t_eq "--uninstall removes the launcher" \
-		"$(sed -n '/^cmd_uninstall() {$/,/^}$/p' "$T_MYTM" | count_match 'rm -f "$JOBS_LAUNCHER"')" "1"
 	t_match "the default config leaves the jobs without it" "$(cmd_create_config)" "JOBS_RUN_WITH_FULL_DISK_ACCESS=0"
+	t_match "...and names my-fda's launcher" "$(cmd_create_config)" \
+		'^JOBS_LAUNCHER="/Library/PrivilegedHelperTools/my-fda-my-tm"'
 
-	if command -v clang >/dev/null 2>&1 && command -v codesign >/dev/null 2>&1; then
-		_il_d="$T_ROOT/il"; mkdir -p "$_il_d"
-		printf '#!/bin/dash\nexit 0\n' >"$_il_d/my-tm"; chmod 755 "$_il_d/my-tm"
-		launcher_build "$_il_d/my-tm" "$_il_d/launcher" >/dev/null 2>&1
-		t_eq "a launcher built for this my-tm is current" \
-			"$(launcher_is_current "$_il_d/launcher" "$_il_d/my-tm" && echo current || echo stale)" "current"
-		t_eq "for a different my-tm it is stale" \
-			"$(launcher_is_current "$_il_d/launcher" "$_il_d/elsewhere/my-tm" && echo current || echo stale)" "stale"
-		t_eq "and a missing one is stale" \
-			"$(launcher_is_current "$_il_d/none" "$_il_d/my-tm" && echo current || echo stale)" "stale"
-		rm -rf "$_il_d"
-	else
-		t_skip "launcher staleness" "needs clang and codesign"
-	fi
-	_il_f="$T_ROOT/perms"; : >"$_il_f"
-	# shellcheck disable=SC2012  # owner and group columns only
-	_il_og=$(ls -ld "$_il_f" | awk '{ print $3 ":" $4 }')   # a new file takes its DIRECTORY's group (BSD)
-	chmod 0740 "$_il_f"
-	t_eq "a launcher -rwxr----- of its owner and group has the launcher's shape" \
-		"$(launcher_perms_ok "$_il_f" "$_il_og" && echo ok || echo fix)" "ok"
-	chmod 0700 "$_il_f"
-	t_eq "...0700 (an older install's) does not: the screen's user cannot read it" \
-		"$(launcher_perms_ok "$_il_f" "$_il_og" && echo ok || echo fix)" "fix"
-	## my-fix-permissions mirrors 0740 with a path rule (00116) that beats its
-	## recursive 750 (00117), so 0750 is a mode --install puts right and the
-	## two tools no longer undo each other.
-	chmod 0750 "$_il_f"
-	t_eq "...and 0750 does not either: group execute is not the group's to have" \
-		"$(launcher_perms_ok "$_il_f" "$_il_og" && echo ok || echo fix)" "fix"
-	chmod 0740 "$_il_f"
-	t_eq "...nor another group" \
-		"$(launcher_perms_ok "$_il_f" "$(id -un):nosuchgroup" && echo ok || echo fix)" "fix"
-	rm -f "$_il_f"
-	_il_li=$(sed -n '/^launcher_install() {$/,/^}$/p' "$T_MYTM")
+	## the NAME my-fda knows it by -- and the path an older my-tm used, which
+	## names no launcher of my-fda's and must stop --install, not be built
+	t_eq "my-fda's launcher is known by its name" \
+		"$(launcher_name /Library/PrivilegedHelperTools/my-fda-my-tm)" "my-tm"
+	t_eq "...the launcher an older my-tm built for itself is none of my-fda's" \
+		"$(launcher_name /LINKS/local/sbin/my-tm-launcher || echo none)" "none"
+	t_eq "...nor is my-fda- without a name" "$(launcher_name /x/my-fda- || echo none)" "none"
 	# shellcheck disable=SC2016  # the literal source text is matched, not a variable
-	t_eq "the launcher is built root:<the cache's group> 0740, and an existing one put right" \
-		"$(printf '%s\n' "$_il_li" | count_match 'run_traced chown "root:$_li_grp"') $(printf '%s\n' "$_il_li" | count_match 'run_traced chmod 0740')" "2 2"
-	## Group execute is only safe because the launcher refuses a non-root uid.
-	## That guard is what the mode leans on, so it is asserted HERE too: a
-	## copy without it must fail this test, not just the launcher's own.
-	t_eq "...and the source it builds refuses any uid but the one compiled in" \
-		"$(launcher_source | count_match 'getuid() != (uid_t)MY_TM_RUN_UID')" "1"
-	t_eq "...which is 0 unless a build says otherwise, and it exits 77" \
-		"$(launcher_source | count_match '#define MY_TM_RUN_UID 0') $(launcher_source | count_match 'return 77;')" "1 1"
-	# shellcheck disable=SC2016  # the literal source text is matched, not a variable
-	t_eq "...and --install never overrides it: only the suite passes that" \
-		"$(printf '%s\n' "$_il_li" | count_match 'LAUNCHER_RUN_UID')" "0"
-	# shellcheck disable=SC2016  # the literal source text is matched, not a variable
-	t_eq "...the group being the one --install gives the cache" \
-		"$(printf '%s\n' "$_il_body" | count_match 'launcher_install "$JOBS_LAUNCHER" "$MY_TM_BIN" "$_group"')" "1"
+	t_eq "--install stops at such a JOBS_LAUNCHER before it changes anything" \
+		"$(printf '%s\n' "$_il_body" | count_match '! launcher_name "$JOBS_LAUNCHER" >/dev/null; then')" "1"
 
-	MY_TM_BIN="$_il_bin"; JOB_PROGRAM="$_il_prog"; LOG_DIR_ROOT="$_il_log"
-	JOBS_RUN_WITH_FULL_DISK_ACCESS="$_il_a"; JOBS_LAUNCHER="$_il_l"
-}
-
-t_test_fda_add() {
-	printf '\n--install hands a new launcher to my-fda\n'
-	_fd_c="$FDA_CMD"; _fd_d="$T_ROOT/fda"; mkdir -p "$_fd_d/bin"
-	: >"$_fd_d/launcher"; _fd_real="$(cd -P "$_fd_d" && pwd)/launcher"
-	cat >"$_fd_d/bin/fda" <<EOF
-#!/bin/sh
-printf '%s' "\$*" >>"$_fd_d/log"
-[ "\$1" = remove ] && { printf ' <' >>"$_fd_d/log"; tr -d '\n' >>"$_fd_d/log"; }
-echo >>"$_fd_d/log"
-[ "\$1" = list ] && printf 'abc123\t%s\tallowed[2]\t-\n' "$_fd_real"
+	_il_d="$T_ROOT/il"; mkdir -p "$_il_d"
+	cat >"$_il_d/my-fda" <<_EOF
+#!/bin/dash
+printf '%s\n' "\$*" >>"$_il_d/log"
+case "\$1" in
+	create) : >"$_il_d/my-fda-\$2"; chmod 755 "$_il_d/my-fda-\$2" ;;
+	status) cat "$_il_d/row"; exit "\$(cat "$_il_d/rc")" ;;
+esac
 exit 0
-EOF
-	chmod 0755 "$_fd_d/bin/fda"
-	FDA_CMD="$_fd_d/bin/fda"
-	t_eq "at a terminal: the old grant goes (found by the REAL path), then my-fda add" \
-		"$( ( at_terminal() { return 0; }; fda_add "$_fd_d/launcher" >/dev/null 2>&1; echo "rc $?" ); cat "$_fd_d/log")" \
-		"rc 0
-list
-remove go <abc123
-add $_fd_d/launcher"
-	rm -f "$_fd_d/log"
-	t_eq "...nobody at the terminal (a remote --install): my-fda is not run, the step is printed" \
-		"$( ( at_terminal() { return 1; }; fda_add "$_fd_d/launcher" >/dev/null 2>&1; echo "rc $?" ); [ -e "$_fd_d/log" ] && echo ran)" \
-		"rc 1"
-	FDA_CMD="$_fd_d/bin/nosuch-fda"
-	t_eq "...no my-fda here: the same" \
-		"$( ( at_terminal() { return 0; }; fda_add "$_fd_d/launcher" >/dev/null 2>&1; echo "rc $?" ) )" "rc 1"
+_EOF
+	chmod 755 "$_il_d/my-fda"
+	FDA_CMD="$_il_d/my-fda"; JOBS_LAUNCHER="$_il_d/my-fda-my-tm"
+	printf '0\n' >"$_il_d/rc"
+	printf 'my-tm  /usr/local/sbin/my-tm  current[0abc]  grant 1ba022 allowed[2]  used by ch.x.my-tm  -\n' >"$_il_d/row"
+
+	: >"$_il_d/log"
+	JOBS_RUN_WITH_FULL_DISK_ACCESS=1; job_program_install >"$_il_d/out" 2>&1
+	t_eq "no launcher: my-fda creates it for this my-tm, then reports on it" \
+		"$(tr '\n' '|' <"$_il_d/log")" "create my-tm /usr/local/sbin/my-tm|status my-tm|"
+	t_eq "...and the jobs run it, with the access" \
+		"$JOB_PROGRAM $JOBS_RUN_WITH_FULL_DISK_ACCESS" "$_il_d/my-fda-my-tm 1"
+	t_match "...its row is shown" "$(cat "$_il_d/out")" "launcher:   my-tm  /usr/local/sbin/my-tm  current"
+
+	: >"$_il_d/log"
+	JOBS_RUN_WITH_FULL_DISK_ACCESS=1; job_program_install >"$_il_d/out" 2>&1
+	t_eq "a launcher there is never rebuilt: a rebuild loses its grant" \
+		"$(tr '\n' '|' <"$_il_d/log")" "status my-tm|"
+
+	## a target that merely STARTS like this my-tm is another program
+	printf 'my-tm  /usr/local/sbin/my-tm.old  current[0abc]  grant 1ba022 allowed[2]  used by -  -\n' >"$_il_d/row"
+	: >"$_il_d/log"
+	JOBS_RUN_WITH_FULL_DISK_ACCESS=1; job_program_install >"$_il_d/out" 2>&1
+	t_eq "a launcher for another program: the jobs run my-tm without the access" \
+		"$JOB_PROGRAM $JOBS_RUN_WITH_FULL_DISK_ACCESS" "/usr/local/sbin/my-tm 0"
+	t_match "...the way to rebuild it is printed" "$(cat "$_il_d/out")" \
+		"runs another program than /usr/local/sbin/my-tm -- to rebuild it: $FDA_CMD destroy my-tm go"
+	t_eq "...and nothing is destroyed or created for it" "$(tr '\n' '|' <"$_il_d/log")" "status my-tm|"
+
+	printf 'my-tm  /usr/local/sbin/my-tm  current[0abc]  grant none  used by -  no grant -> my-fda add x\n' >"$_il_d/row"
+	: >"$_il_d/log"
+	_il_o=$( (at_terminal() { return 1; }; launcher_install "$JOBS_LAUNCHER" "$MY_TM_BIN") 2>&1)
+	t_match "no grant, nobody at the terminal: one TODO names the command" \
+		"$_il_o" "ATTENTION TODO: grant it Full Disk Access: $FDA_CMD add $JOBS_LAUNCHER, at the Mac's screen"
+	t_eq "...and asks my-fda for nothing more" "$(tr '\n' '|' <"$_il_d/log")" "status my-tm|"
+	: >"$_il_d/log"
+	_il_o=$( (at_terminal() { return 0; }; launcher_install "$JOBS_LAUNCHER" "$MY_TM_BIN") 2>&1)
+	t_eq "no grant, someone at the terminal: my-fda add opens the pane" \
+		"$(tr '\n' '|' <"$_il_d/log")" "status my-tm|add $JOBS_LAUNCHER|"
+	t_eq "...and no TODO is left" "$(printf '%s\n' "$_il_o" | count_match 'ATTENTION TODO')" "0"
+
+	printf '1\n' >"$_il_d/rc"
+	JOBS_RUN_WITH_FULL_DISK_ACCESS=1; job_program_install >"$_il_d/out" 2>&1
+	t_eq "my-fda status failing: the launcher there is used as it is" \
+		"$JOB_PROGRAM $JOBS_RUN_WITH_FULL_DISK_ACCESS" "$_il_d/my-fda-my-tm 1"
+	t_match "...and says so" "$(cat "$_il_d/out")" "status my-tm failed \[1\], the launcher is used as it is"
+
+	rm -f "$_il_d/my-fda-my-tm"; : >"$_il_d/log"
+	FDA_CMD="$_il_d/nosuch"
+	JOBS_RUN_WITH_FULL_DISK_ACCESS=1; job_program_install >"$_il_d/out" 2>&1
+	t_eq "no my-fda here: the jobs run my-tm, the access dropped to 0 for this run" \
+		"$JOB_PROGRAM $JOBS_RUN_WITH_FULL_DISK_ACCESS" "/usr/local/sbin/my-tm 0"
+	t_match "...in one line naming FDA_CMD" "$(cat "$_il_d/out")" "$_il_d/nosuch is not here (FDA_CMD)"
+	t_eq "...and nothing is built" \
+		"$(wc -c <"$_il_d/log" | tr -d ' ') $([ -e "$_il_d/my-fda-my-tm" ] && echo built || echo none)" "0 none"
+
+	_il_o=$(launcher_uninstall "$_il_d/my-fda-my-tm" 2>&1)
+	t_match "--uninstall without my-fda prints the step" "$_il_o" "ATTENTION TODO: remove the launcher and its grant: $_il_d/nosuch destroy my-tm go"
+	FDA_CMD="$_il_d/my-fda"
+	launcher_uninstall "$_il_d/my-fda-my-tm" >/dev/null 2>&1
+	t_eq "--uninstall: my-fda destroys the launcher with its grant" \
+		"$(tr '\n' '|' <"$_il_d/log")" "destroy my-tm go|"
+	_il_o=$(launcher_uninstall /LINKS/local/sbin/my-tm-launcher 2>&1)
+	t_match "...one of another shape is left to a person" "$_il_o" \
+		"ATTENTION TODO: remove /LINKS/local/sbin/my-tm-launcher and its Full Disk Access entry"
 	# shellcheck disable=SC2016  # the literal source text is matched, not a variable
-	t_eq "a NEW launcher is handed to fda_add; the printed step is only its fallback" \
-		"$(sed -n '/^launcher_install() {$/,/^}$/p' "$T_MYTM" | count_match 'fda_add "$_li_path"')" "1"
-	FDA_CMD="$_fd_c"; rm -rf "$_fd_d"
+	t_eq "...which is what --uninstall calls" \
+		"$(sed -n '/^cmd_uninstall() {$/,/^}$/p' "$T_MYTM" | count_match 'launcher_uninstall "$JOBS_LAUNCHER"')" "1"
+	rm -rf "$_il_d"
+
+	MY_TM_BIN="$_il_bin"; JOB_PROGRAM="$_il_prog"; LOG_DIR_ROOT="$_il_log"; FDA_CMD="$_il_f"
+	JOBS_RUN_WITH_FULL_DISK_ACCESS="$_il_a"; JOBS_LAUNCHER="$_il_l"
 }
 
 ## The jobs reach an ssh location as root with nobody at the screen, so a
@@ -14548,137 +14368,70 @@ t_test_mount_failure_says_why() {
 	mv -f "$T_ROOT/mount_apfs.mw" "$_mw_stub"
 }
 
+## The jobs run my-tm through my-fda's launcher: it refuses any uid but root,
+## SPAWNS my-tm, waits for it and exits with its status. A minimal launcher of
+## that shape is built here for THIS uid (MY_TM_RUN_UID), so the path my-tm
+## takes under launchd is exercised without root or a grant.
 t_test_launcher() {
-	printf '\nThe Full Disk Access launcher\n'
-	_ln_c="$(dirname "$T_MYTM")/my-tm-launcher.c"
-	if [ -f "$_ln_c" ]; then
-		t_eq "the source carried inside my-tm is my-tm-launcher.c, byte for byte" \
-			"$(launcher_source_hash)" "$(md5_file "$_ln_c")"
-	else
-		t_skip "embedded launcher source matches my-tm-launcher.c" "not in a checkout"
-	fi
-	if ! command -v clang >/dev/null 2>&1 || ! command -v codesign >/dev/null 2>&1; then
-		t_skip "building the launcher" "needs clang and codesign"
+	printf '\nmy-tm behind a spawn-and-wait launcher\n'
+	if ! command -v clang >/dev/null 2>&1; then
+		t_skip "my-tm behind a spawn-and-wait launcher" "needs clang"
 		return 0
 	fi
 	_ln_d="$T_ROOT/launcher"; mkdir -p "$_ln_d"
+	cat >"$_ln_d/launcher.c" <<'_EOF'
+#include <errno.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char **environ;
+int main(int argc, char **argv) {
+	pid_t pid; int st, rc;
+	(void)argc;
+	if (getuid() != (uid_t)MY_TM_RUN_UID) {
+		fprintf(stderr, "runs only as uid %d\n", MY_TM_RUN_UID);
+		return 77;
+	}
+	argv[0] = (char *)TARGET;
+	rc = posix_spawn(&pid, TARGET, NULL, NULL, argv, environ);
+	if (rc != 0) { fprintf(stderr, "posix_spawn: %s\n", strerror(rc)); return 71; }
+	while (waitpid(pid, &st, 0) < 0)
+		if (errno != EINTR) return 70;
+	return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+}
+_EOF
 	# shellcheck disable=SC2016  # writing a script: $@ belongs to the stub
-	printf '#!/bin/dash\nprintf "%%s\\n" "$@" >"%s/ran.args"\n' "$_ln_d" >"$_ln_d/fake-my-tm"
+	printf '#!/bin/dash\necho "$#" >"%s/ran.n"\nprintf "%%s\\n" "$@" >"%s/ran.args"\nexit 3\n' \
+		"$_ln_d" "$_ln_d" >"$_ln_d/fake-my-tm"
 	chmod 755 "$_ln_d/fake-my-tm"
-	_ln_b="$_ln_d/my-tm-launcher"
+	_ln_b="$_ln_d/as-me"; _ln_r="$_ln_d/as-root"; _ln_m="$_ln_d/my-tm"
+	clang -O2 -Wall "-DTARGET=\"$_ln_d/fake-my-tm\"" "-DMY_TM_RUN_UID=$(id -u)" \
+		-o "$_ln_b" "$_ln_d/launcher.c" >"$_ln_d/cc" 2>&1
+	clang -O2 -Wall "-DTARGET=\"$_ln_d/fake-my-tm\"" "-DMY_TM_RUN_UID=0" \
+		-o "$_ln_r" "$_ln_d/launcher.c" >>"$_ln_d/cc" 2>&1
+	clang -O2 -Wall "-DTARGET=\"$T_MYTM\"" "-DMY_TM_RUN_UID=$(id -u)" \
+		-o "$_ln_m" "$_ln_d/launcher.c" >>"$_ln_d/cc" 2>&1
+	t_eq "the three test launchers build, without a warning" \
+		"$([ -x "$_ln_b" ] && [ -x "$_ln_r" ] && [ -x "$_ln_m" ] && echo built) $(wc -c <"$_ln_d/cc" | tr -d ' ')" "built 0"
 
-	## The installed launcher runs for uid 0 only. The suite is refused as
-	## root, so the pass-through below is exercised on a launcher built for
-	## THIS uid -- the one thing LAUNCHER_RUN_UID exists for -- and the
-	## refusal itself is checked on a second build that wants root.
-	LAUNCHER_RUN_UID=$(id -u) launcher_build "$_ln_d/fake-my-tm" "$_ln_b" >/dev/null 2>&1
-	t_eq "it builds" "$([ -x "$_ln_b" ] && echo built)" "built"
-
-	"$_ln_b" >"$_ln_d/o" 2>"$_ln_d/e"; _ln_rc=$?
-	t_eq "with no arguments it runs nothing, prints no output, exits 64" \
-		"$_ln_rc $(wc -c <"$_ln_d/o" | tr -d ' ') $([ -f "$_ln_d/ran.args" ] && echo ran || echo idle)" "64 0 idle"
-	t_match "and explains itself" "$(cat "$_ln_d/e")" "usage: my-tm-launcher"
-	## each check starts clean, so it fails for its own reason only
-	rm -f "$_ln_d/ran.args"
-	t_eq "--help explains, exits 0, runs nothing" \
-		"$("$_ln_b" --help >/dev/null 2>&1; echo $?) $([ -f "$_ln_d/ran.args" ] && echo ran || echo idle)" "0 idle"
-	t_eq "--version names the program and THIS source" \
-		"$("$_ln_b" --version)" "my-tm-launcher (runs $_ln_d/fake-my-tm, source $(launcher_source_hash))"
-
-	"$_ln_b" --maintenance "a b" >/dev/null 2>&1
-	t_eq "anything else runs the fixed program, arguments intact" \
+	"$_ln_b" --maintenance "a b" >/dev/null 2>&1; _ln_rc=$?
+	t_eq "my-tm's arguments arrive intact, a space inside one too" \
 		"$(tr '\n' '|' <"$_ln_d/ran.args" 2>/dev/null)" "--maintenance|a b|"
-	rm -f "$_ln_d/ran.args"
-	"$_ln_b" --help extra >/dev/null 2>&1
-	t_eq "--help with more arguments is passed through" \
-		"$(tr '\n' '|' <"$_ln_d/ran.args" 2>/dev/null)" "--help|extra|"
-	t_match "it is ad-hoc signed as my-tm-launcher" "$(codesign -dv "$_ln_b" 2>&1)" "Identifier=my-tm-launcher"
+	t_eq "...and its exit status is the launcher's" "$_ln_rc" "3"
+	rm -f "$_ln_d/ran.args" "$_ln_d/ran.n"
+	"$_ln_b" >/dev/null 2>&1
+	t_eq "no arguments: my-tm runs with none" "$(cat "$_ln_d/ran.n" 2>/dev/null)" "0"
 
-	## THE GUARD, on a launcher built the way --install builds it: anyone but
-	## root is refused, and nothing is run. Without it a member of the
-	## launcher's group could have launchd start it with a --config of their
-	## own, which my-tm reads as shell, and so borrow its Full Disk Access.
-	_ln_r="$_ln_d/root-only"
-	launcher_build "$_ln_d/fake-my-tm" "$_ln_r" >/dev/null 2>&1
 	rm -f "$_ln_d/ran.args"
 	_ln_rrc=$("$_ln_r" --maintenance >/dev/null 2>"$_ln_d/re"; echo $?)
 	t_eq "built for root, it refuses this uid with 77 and runs nothing" \
 		"$_ln_rrc $([ -f "$_ln_d/ran.args" ] && echo ran || echo idle)" "77 idle"
-	t_match "...and says which uid it wants" "$(cat "$_ln_d/re")" "runs only as uid 0"
-	t_eq "...while --help and --version stay open: they run no my-tm" \
-		"$("$_ln_r" --help >/dev/null 2>&1; echo $?) $("$_ln_r" --version >/dev/null 2>&1; echo $?)" "0 0"
 
-	## a payload that still COMPILES: C joins adjacent string literals, so
-	## '.../a" "b' would build cleanly and quietly run '.../ab' instead
-	launcher_build "$_ln_d/a\" \"b" "$_ln_d/evil" >/dev/null 2>&1
-	t_eq "a my-tm path containing a quote is refused, nothing written" \
-		"$([ -e "$_ln_d/evil" ] && echo written || echo refused)" "refused"
+	t_eq "the real my-tm answers through it as it does directly" \
+		"$("$_ln_m" --version 2>&1; echo "rc $?")" "$("$T_MYTM" --version 2>&1; echo "rc $?")"
 	rm -rf "$_ln_d"
-}
-
-t_test_git_commit_write() {
-	printf '\nCommitting what --install wrote into a tracked tree\n'
-	if ! command -v git >/dev/null 2>&1; then
-		t_skip "committing the launcher" "needs git"
-		return 0
-	fi
-	_gc_d="$T_ROOT/gcw"
-	mkdir "$_gc_d"
-
-	## NOT a repository: the default JOBS_LAUNCHER (/usr/local/sbin) is no
-	## tree, and a run there must say nothing at all about git
-	printf 'x\n' >"$_gc_d/loose"
-	_gc_out=$(git_commit_write "$_gc_d/loose" "why" 2>&1)
-	t_eq "outside a repository it is silent and succeeds" \
-		"[$_gc_out] $?" "[] 0"
-
-	_gc_r="$_gc_d/repo"
-	git init -q "$_gc_r" 2>/dev/null
-	git -C "$_gc_r" config user.email t@example.com
-	git -C "$_gc_r" config user.name tester
-	mkdir "$_gc_r/sbin"
-	printf 'first\n' >"$_gc_r/sbin/my-tm-launcher"
-	printf 'theirs\n' >"$_gc_r/other"
-	git -C "$_gc_r" add -A >/dev/null 2>&1
-	git -C "$_gc_r" commit -q -m base
-
-	## the launcher changes AND a neighbour's file is dirty at the same moment:
-	## the pathspec is what keeps their work out of my-tm's commit
-	printf 'rebuilt\n' >"$_gc_r/sbin/my-tm-launcher"
-	printf 'their edit\n' >"$_gc_r/other"
-	git_commit_write "$_gc_r/sbin/my-tm-launcher" "--install built it" >/dev/null 2>&1
-	t_eq "the launcher is committed" \
-		"$(git -C "$_gc_r" status --porcelain -- sbin/my-tm-launcher | wc -l | tr -d ' ')" "0"
-	t_match "and the message says what and why" \
-		"$(git -C "$_gc_r" log -n 1 --format=%s)" "--install built it"
-	t_eq "a neighbour's edit in the same tree is left alone" \
-		"$(git -C "$_gc_r" status --porcelain -- other)" " M other"
-
-	## nothing to commit: a second --install that rebuilt nothing is silent,
-	## and adds no empty commit on top
-	_gc_n=$(git -C "$_gc_r" rev-list --count HEAD)
-	_gc_out=$(git_commit_write "$_gc_r/sbin/my-tm-launcher" "--install built it" 2>&1)
-	t_eq "with nothing to commit it is silent and adds no commit" \
-		"[$_gc_out] $(git -C "$_gc_r" rev-list --count HEAD)" "[] $_gc_n"
-
-	## --uninstall's removal: the file is GONE, so the worktree state of that
-	## path IS the deletion and the pathspec commit records it
-	rm -f "$_gc_r/sbin/my-tm-launcher"
-	git_commit_write "$_gc_r/sbin/my-tm-launcher" "--uninstall removed it" >/dev/null 2>&1
-	t_eq "a removed launcher is committed as a deletion" \
-		"$(git -C "$_gc_r" status --porcelain -- sbin/my-tm-launcher | wc -l | tr -d ' ')" "0"
-	t_eq "and it is really gone from the tree, not merely unstaged" \
-		"$(git -C "$_gc_r" ls-files -- sbin/my-tm-launcher)" ""
-
-	## both writers go through the one helper -- a call site that bypasses it
-	## is exactly the uncommitted file this exists to prevent
-	# shellcheck disable=SC2016  # the literal source text is matched, not a variable
-	t_eq "launcher_install commits what it built" \
-		"$(sed -n '/^launcher_install() {$/,/^}$/p' "$T_MYTM" | count_match 'git_commit_write "$_li_path"')" "1"
-	# shellcheck disable=SC2016  # the literal source text is matched, not a variable
-	t_eq "and --uninstall commits what it removed" \
-		"$(sed -n '/^cmd_uninstall() {$/,/^}$/p' "$T_MYTM" | count_match 'git_commit_write "$JOBS_LAUNCHER"')" "1"
-	rm -rf "$_gc_d"
 }
 
 t_test_network_volume_of() {
@@ -15873,8 +15626,6 @@ _rt_list() {
 	_rt vol_device                           && t_test_vol_device
 	_rt launcher                             && t_test_launcher
 	_rt install_launcher                     && t_test_install_launcher
-	_rt git_commit_write                     && t_test_git_commit_write
-	_rt fda_add                              && t_test_fda_add
 	_rt little_snitch                        && t_test_little_snitch
 	_rt mount_failure_says_why               && t_test_mount_failure_says_why
 	_rt job_guidance                         && t_test_job_guidance

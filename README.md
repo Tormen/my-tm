@@ -176,9 +176,9 @@ INSTALL & SET UP
                                  Access locally and on each configured ssh host;
                                  <SSH-HOST> does just that one, all if omitted.
                                  The jobs get Full Disk Access only with
-                                 JOBS_RUN_WITH_FULL_DISK_ACCESS=1 -- through a
-                                 launcher --install builds, granted once in
-                                 System Settings. A command says so where that
+                                 JOBS_RUN_WITH_FULL_DISK_ACCESS=1 -- through the
+                                 launcher my-fda creates, granted by my-fda add.
+                                 A command says so where that
                                  changed what it did. With LITTLE_SNITCH it
                                  also allows, in Little Snitch, any program
                                  via ssh to any host on each ssh location's
@@ -1046,8 +1046,8 @@ change before making it.
    its first run and that only becomes reachable as `/tm` after the reboot.
    `--install` says so in one line and names `my-tm refresh` for building it
    at once.
-5. with `JOBS_RUN_WITH_FULL_DISK_ACCESS=1`, builds the launcher the jobs run
-   through (below) and prints the one manual step, granting it Full Disk Access.
+5. with `JOBS_RUN_WITH_FULL_DISK_ACCESS=1`, has my-fda create the launcher the
+   jobs run through (below) and grant it Full Disk Access.
 6. writes the completion file to the **invoking** user's
    `~/.zsh/completions/_my-tm` (`$SUDO_USER`'s home, owned by them, never
    root's), and only when the content differs — that also happens on every
@@ -1074,63 +1074,40 @@ override it per Mac in the local one, which is loaded on top:
 | 0 | `HEALTH_VERIFY` checksums fail, and a store on a network volume reads as empty |
 | 1 | everything |
 
-The launcher, `my-tm-launcher.c` (carried inside my-tm, byte for byte):
+The launcher is **my-fda's**, not my-tm's, so the house has one launcher
+builder with one guard. `--install` asks `FDA_CMD` (default `my-fda`, looked
+up in PATH) for it:
 
-* runs ONE path, compiled in at build time — the installed my-tm — with its
-  arguments passed through. It cannot run anything else, and no site path is
-  written in its source;
-* with no arguments, or exactly `--help`, explains itself and runs nothing;
-  `--version` prints the my-tm path and the hash of the source it was built from;
-* is built with `clang`, ad-hoc signed (`codesign -s -`) and installed at
-  `JOBS_LAUNCHER`, `0740 root:TM_GROUP` -- the cache's group READS it, which
-  System Settings needs to add it to Full Disk Access, and does not run it. An
-  existing launcher is put right by the next `--install`, `0750` and an older
-  install's `0700` alike. `/LINKS/local/sbin` is under a recursive `750`
-  (my-fix-permissions 00117), which claimed this file until that tool added a
-  path rule mirroring `0740` (00116); a path rule beats a recursive one there,
-  so the two agree rather than undoing each other every run;
-* RUNS ONLY AS ROOT. `--help` and `--version` are open to anyone who can read
-  the file -- they run no my-tm and use no grant -- but anything else exits 77
-  unless uid 0. Group execute would otherwise hand the grant to the group: the
-  launcher passes every argument and the whole environment to my-tm, my-tm
-  reads the file named by `--config` (and `$MY_TM_CONFIG`) as shell, and a
-  launchd-started launcher is the one case where its Full Disk Access counts,
-  so a group member could have launchd run their own shell code with it. The
-  mode alone should not have to carry this: it depends on two tools' configs
-  agreeing about one path, and a future recursive rule could claim the file
-  again. The guard holds whatever the mode says; `--install`
-  rebuilds it only when it is missing or its `--version` no longer matches,
-  and refuses a `JOBS_LAUNCHER`
-  inside a group- or world-writable tree. Without `clang` or `codesign` the
-  jobs run my-tm directly, and `--install` says so;
-* is COMMITTED where it lands, when that is a git work tree, by the run that
-  wrote it -- `--install` after building it, `--uninstall` after removing it,
-  each naming what and why. A machine may point `JOBS_LAUNCHER` at a tracked
-  directory so the launcher travels with it, and a file left uncommitted there
-  blocks whoever maintains that tree next: they cannot tell a tool's write
-  from a hand edit, and my-tm can. Only that one path is committed, never a
-  neighbour's work, and nothing is pushed -- publishing the tree belongs to
-  whoever owns it. Outside a repository it does nothing and says nothing, and
-  a commit that cannot be made is a warning naming the command, not a failed
-  install.
+* **none there:** `my-fda create my-tm <path to my-tm>` compiles it, signs it
+  with the hardened runtime and installs it `root:wheel 755` as
+  `/Library/PrivilegedHelperTools/my-fda-my-tm`, which is what `JOBS_LAUNCHER`
+  names by default. `JOBS_LAUNCHER` must be my-fda's `.../my-fda-<NAME>`:
+  `--install` stops at any other path, the `/LINKS/local/sbin/my-tm-launcher`
+  an older my-tm built for itself among them;
+* **one there:** `my-fda status my-tm` shows it -- its target, whether it is
+  built from my-fda's current source, its grant and the job using it. It is
+  never rebuilt by `--install`: a rebuild is a new program to macOS and loses
+  the grant. One that runs another program than this my-tm is not used, and
+  the commands that rebuild it are printed (`my-fda destroy my-tm go`, then
+  `--install go`, then the grant);
+* **no grant:** with someone at the terminal, `my-fda add` opens the pane and
+  shows the launcher to drag in; otherwise -- a remote install over ssh -- one
+  `ATTENTION TODO` names that command;
+* **no my-fda:** `JOBS_RUN_WITH_FULL_DISK_ACCESS` drops to 0 for that run, in
+  one line naming `FDA_CMD`: the jobs run my-tm directly, and what needs the
+  access reports as refused.
 
-**One manual step:** System Settings > Privacy & Security > Full Disk Access >
-add the launcher. macOS ties the grant to that exact build, so a rebuild needs
-granting again. Editing my-tm itself does not -- but editing the LAUNCHER's own
-source does, because `--install` then finds the installed one stale and builds
-it afresh; that is what the uid guard of 2026-11-05 costs, once per machine.
-With `FDA_CMD` (default `my-fda`, looked up in PATH) and someone at the
-terminal, `--install` does the rest after a rebuild: the previous build's grant
-goes, `my-fda add` opens the pane and shows the launcher to drag in, then
-checks it. Otherwise -- no `my-fda`, or a remote install over ssh -- it prints
-the step.
+The launcher runs its one compiled-in program, spawns it and waits, forwards
+the signals launchd sends, and exits with its status. It runs **only as root**:
+any other uid gets `ERROR 00081 [77]` before my-tm is reached, so its file
+being executable by everyone gives them nothing -- launchd starts it, and only
+launchd's run carries the grant. A root run from a Terminal is covered by
+Terminal's own grant, not the launcher's. `--uninstall` removes it with its
+grant, by `my-fda destroy my-tm go`.
 
-Only the launcher's fixed my-tm gains the access, and only root can change that
-file. From a Terminal the launcher runs **only as root** -- any other uid is
-refused with 77 before my-tm is reached -- and a root run there is covered by
-Terminal's own grant, not the launcher's. `--help` and `--version` answer for
-anyone who can read the file, which is how a deployed build is compared against
-its source.
+The suite builds a minimal launcher of the same shape for its own uid, so the
+path my-tm takes under launchd -- arguments, exit status, the uid refusal --
+is tested without root or a grant.
 
 **Hints.** A command mentions this value only where it changed what it did in
 that run, in one line naming the value to flip:
@@ -1768,7 +1745,8 @@ BACKUP_SCHEDULE="on-boot"       # space-separated, combinable. Examples:
                                 #   on-boot 03:30 15:30 -> RunAtLoad + both times
                                 #   Mon 03:30          -> weekly
 JOBS_RUN_WITH_FULL_DISK_ACCESS=0 # 1: the jobs run my-tm through JOBS_LAUNCHER (§9)
-JOBS_LAUNCHER="/usr/local/sbin/my-tm-launcher"  # built by --install; root:TM_GROUP 0740
+JOBS_LAUNCHER="/Library/PrivilegedHelperTools/my-fda-my-tm"  # my-fda's my-fda-<NAME>
+FDA_CMD="my-fda"                # creates the launcher and grants it (§9)
 # --- backup control (from the old my-tm.sh) ---
 BACKUP_VOLUME=""                # "" = ask tmutil. Resolved ONCE at startup
 POST_BACKUP_DEFAULT="eject"     # none | unmount | eject, when a backup ends
