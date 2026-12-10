@@ -31,14 +31,12 @@ umask 027
 US="${0##*/}"
 US="${US%.sh}"
 ## MY_TM_VERSION names the release these bytes are BASED on -- only a release
-## commit sets it. SCRIPT_COMMIT is the commit this file was released from and
-## SCRIPT_RELEASE what 'git describe --tags --long' said then (<nearest
-## tag>-<commits since it>-g<short sha>); both are written by '--stamp-version'
-## so the ROOT-OWNED COPY the daemons run -- which has no git beside it -- can
-## still say which release it is and whether it is one.
+## commit sets it ('my-rollout release', which does not tag). SCRIPT_COMMIT is
+## the commit this file was released from, written by the release (and by
+## '--stamp-version'), so the ROOT-OWNED COPY the daemons run -- which has no
+## git beside it -- can still say which commit it came from.
 MY_TM_VERSION="0.9.2"
 SCRIPT_COMMIT="4e60b0b"
-SCRIPT_RELEASE="v0.9.1-143-g69e857c"
 
 ## The first 12 hex of this file's own SHA-256: the value that identifies the
 ## bytes. my-tm is COPIED to its installed path, so this is what tells the
@@ -49,10 +47,6 @@ build_id() {
 	printf '%s' "${_bi:-unknown}"
 }
 
-## my-tm 0.9.1 (v0.9.1-0-g377d933: the v0.9.1 tag, build 1a2b3c4d5e6f)
-## my-tm 0.9.1+86 (v0.9.1-86-g377d933: 86 commit(s) past v0.9.1, unreleased, ..)
-## Git first (exact in a checkout), the stamp second -- the installed copy has
-## no git, and the stamp lags one release step because it precedes the tag.
 ## The file itself, symlinks resolved; logical directory first so /LINKS/...
 ## stays /LINKS/... instead of expanding to the physical target, falling back
 ## to cd -P when a relative symlink crosses a symlinked parent directory.
@@ -83,44 +77,50 @@ _self_dir() {
 	(cd -P "$(dirname -- "$_sd_f")" 2>/dev/null && pwd -P)
 }
 
+## The version line: MY_TM_VERSION, then how these bytes stand to that
+## release, with the raw values the reading rests on.
+##   my-tm 0.9.2 (b828568: the 0.9.2 release commit, build 1a2b3c4d5e6f)
+##   my-tm 0.9.2+3 (b828568..a1b2c3d: 3 commit(s) past the 0.9.2 release, unreleased, build ..)
+##   my-tm 0.9.2 (commit 4e60b0b, build ..)                a copy with no git
+## The base is the RELEASE COMMIT -- the last commit that changed the
+## MY_TM_VERSION line -- never the nearest tag: releases are not tagged, so a
+## tag names an older release than the number. A copy with no git cannot
+## count: it shows its stamp, SCRIPT_COMMIT.
 version_string() {
 	_vs_b=$(build_id)
-	_vs_d=$(git -c safe.directory='*' -C "$(_self_dir)" describe --tags --long 2>/dev/null)
-	## describe answers about WHERE this file sits, not about what it is: a copy
-	## dropped in a foreign repo gets THAT repo's tags (/LINKS/global is one, and
-	## it holds the copies my-rollout promotes). The stamped commit is the
-	## proof -- a repo that does not have it is not this tool's repo.
-	if [ -n "$_vs_d" ] && [ -n "$SCRIPT_COMMIT" ] \
-	   && ! git -c safe.directory='*' -C "$(_self_dir)" cat-file -e "${SCRIPT_COMMIT}^{commit}" 2>/dev/null; then
-		_vs_d=""
+	_vs_f=$(_self_file)
+	_vs_g=$(_self_dir)
+	_vs_r=""
+	## git answers about WHERE this file sits, not about what it is: a copy in a
+	## foreign repo (/LINKS/global holds the copies my-rollout promotes) would
+	## read THAT repo's history. The stamped commit is the proof -- a repo
+	## without it is not this tool's repo.
+	if [ -z "$SCRIPT_COMMIT" ] \
+	   || git -c safe.directory='*' -C "$_vs_g" cat-file -e "${SCRIPT_COMMIT}^{commit}" 2>/dev/null; then
+		_vs_r=$(git -c safe.directory='*' -C "$_vs_g" log -n 1 --format=%h -G '^MY_TM_VERSION=' \
+			-- "$(basename -- "$_vs_f")" 2>/dev/null)
 	fi
-	## The stamp is a PAIR, written together: without SCRIPT_COMMIT there is no
-	## stamp to fall back to, and a lone SCRIPT_RELEASE would be a release claim
-	## nothing backs -- an unstamped file says so.
-	if [ -z "$_vs_d" ] && [ -n "$SCRIPT_COMMIT" ]; then _vs_d=$SCRIPT_RELEASE; fi
-	case "$_vs_d" in
-		*-*-g*)
-			_vs_t=${_vs_d%-*-g*}
-			_vs_n=${_vs_d%-g*}; _vs_n=${_vs_n##*-}
-			if [ "$_vs_n" = 0 ]; then
-				printf '%s %s (%s: the %s tag, build %s)\n' "$US" "$MY_TM_VERSION" "$_vs_d" "$_vs_t" "$_vs_b"
-			else
-				printf '%s %s+%s (%s: %s commit(s) past %s, unreleased, build %s)\n' \
-					"$US" "$MY_TM_VERSION" "$_vs_n" "$_vs_d" "$_vs_n" "$_vs_t" "$_vs_b"
-			fi ;;
-		*)
-			if [ -n "$SCRIPT_COMMIT" ]; then
-				printf '%s %s (commit %s, build %s)\n' "$US" "$MY_TM_VERSION" "$SCRIPT_COMMIT" "$_vs_b"
-			else
-				printf '%s %s (build %s, unstamped)\n' "$US" "$MY_TM_VERSION" "$_vs_b"
-			fi ;;
-	esac
+	if [ -n "$_vs_r" ]; then
+		_vs_h=$(git -c safe.directory='*' -C "$_vs_g" rev-parse --short HEAD 2>/dev/null)
+		## only the commits that touch this tool's folder: in a shared repo
+		## (/LINKS/src) the siblings' commits are not this tool's
+		_vs_n=$(git -c safe.directory='*' -C "$_vs_g" rev-list --count "$_vs_r..HEAD" -- . 2>/dev/null)
+		if [ "$_vs_n" = 0 ]; then
+			printf '%s %s (%s: the %s release commit, build %s)\n' "$US" "$MY_TM_VERSION" "$_vs_r" "$MY_TM_VERSION" "$_vs_b"
+		else
+			printf '%s %s+%s (%s..%s: %s commit(s) past the %s release, unreleased, build %s)\n' \
+				"$US" "$MY_TM_VERSION" "$_vs_n" "$_vs_r" "$_vs_h" "$_vs_n" "$MY_TM_VERSION" "$_vs_b"
+		fi
+	elif [ -n "$SCRIPT_COMMIT" ]; then
+		printf '%s %s (commit %s, build %s)\n' "$US" "$MY_TM_VERSION" "$SCRIPT_COMMIT" "$_vs_b"
+	else
+		printf '%s %s (build %s, unstamped)\n' "$US" "$MY_TM_VERSION" "$_vs_b"
+	fi
 }
 
-## Record HEAD and git's describe string in this file, then AMEND the commit
-## they belong to. Run it after committing and BEFORE pushing -- the amend
-## rewrites the commit -- and tag afterwards, or the tag lands on the commit
-## the amend replaced. The stamped sha lags HEAD by one, which is expected.
+## Record HEAD in this file, then AMEND the commit it belongs to. Run it after
+## committing and BEFORE pushing -- the amend rewrites the commit. The stamped
+## sha lags HEAD by one, which is expected.
 cmd_stamp_version() {
 	_sv_dir=$(cd "$(dirname "$0")" 2>/dev/null && pwd) || err "stamp-version: cannot resolve my own directory"
 	_sv_self="$_sv_dir/$(basename "$0")"
@@ -140,20 +140,18 @@ cmd_stamp_version() {
 	[ -z "$_sv_staged" ] || err "stamp-version: something is staged -- the amend would fold it in: $_sv_staged"
 	git -C "$_sv_dir" diff --quiet -- "$(basename "$0")" 2>/dev/null \
 		|| err "stamp-version: this script has uncommitted edits -- commit them first"
-	_sv_desc=$(git -c safe.directory='*' -C "$_sv_dir" describe --tags --long 2>/dev/null)
 	_sv_tmp=$(tmp_file stamp) || err "stamp-version: cannot make its temp file"
 	cp -p "$_sv_self" "$_sv_tmp" 2>/dev/null
-	sed -e "s|^SCRIPT_COMMIT=.*|SCRIPT_COMMIT=\"$_sv_sha\"|" \
-	    -e "s|^SCRIPT_RELEASE=.*|SCRIPT_RELEASE=\"$_sv_desc\"|" "$_sv_self" > "$_sv_tmp" \
+	sed -e "s|^SCRIPT_COMMIT=.*|SCRIPT_COMMIT=\"$_sv_sha\"|" "$_sv_self" > "$_sv_tmp" \
 		|| { rm -f "$_sv_tmp"; err "stamp-version: could not rewrite the stamp"; }
 	grep -q "^SCRIPT_COMMIT=\"$_sv_sha\"\$" "$_sv_tmp" \
 		|| { rm -f "$_sv_tmp"; err "stamp-version: the rewritten file carries no stamp -- refusing to install it"; }
 	mv -f "$_sv_tmp" "$_sv_self" || { rm -f "$_sv_tmp"; err "stamp-version: could not install the stamped file"; }
 	git -C "$_sv_dir" add -- "$(basename "$0")" || err "stamp-version: git add failed"
 	git -C "$_sv_dir" commit -q --amend --no-edit || err "stamp-version: git amend failed"
-	printf 'stamped SCRIPT_COMMIT=%s SCRIPT_RELEASE=%s -- HEAD is now %s\n' \
-		"$_sv_sha" "${_sv_desc:-<no tag yet>}" "$(git -C "$_sv_dir" rev-parse --short HEAD)"
-	printf '  > the stamped sha lags HEAD by one: amending changes it. Tag AFTER this.\n'
+	printf 'stamped SCRIPT_COMMIT=%s -- HEAD is now %s\n' \
+		"$_sv_sha" "$(git -C "$_sv_dir" rev-parse --short HEAD)"
+	printf '  > the stamped sha lags HEAD by one: amending changes it.\n'
 }
 
 err() {
@@ -15410,6 +15408,58 @@ t_test_version_output() {
 	t_eq "run as my-tm.sh: names the command my-tm" \
 		"$(printf '%s\n' "$_sout" | sed -n '1s/ .*//p')" "my-tm"
 	rm -rf "$T_ROOT/vbin" "$T_ROOT/vglobal"
+
+	## REGRESSION (my-appleRAID on ada, 2026-12-09): 'my-rollout release' does not
+	## tag, so after the untagged v8.3 release and one commit --version read
+	## 'v8.3+27 (v8.2-27-g6f0cfe9: 27 commit(s) past v8.2, unreleased ...)' -- the
+	## number from the release, the count from the last tag; a copy with no git
+	## read its stale describe stamp the same way. Tag 0.9.1, release 0.9.2
+	## untagged, commit once: one base, the release commit. The tool sits in a
+	## folder of a shared repo, as in /LINKS/src: a sibling's commit is not its.
+	_vr="$T_ROOT/vrepo"
+	_vt="$_vr/sh/my-tm"
+	mkdir -p "$_vt" "$_vr/sh/other" "$T_ROOT/vnogit" "$T_ROOT/vforeign"
+	## the user's own git config (hooks, signing) is not the test's
+	_vg() { _vg_d=$1; shift
+		GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$_vg_d" \
+			-c user.name=t -c user.email=t@example.invalid "$@" >/dev/null 2>&1; }
+	_vv() { MY_TM_CONFIG="$T_ROOT/version.conf" "$1" --version 2>/dev/null | sed -n '1p'; }
+	_vrel() {                   # <version> <stamp>: this suite's file as that release
+		sed -e "s/^MY_TM_VERSION=.*/MY_TM_VERSION=\"$1\"/" \
+		    -e "s/^SCRIPT_COMMIT=.*/SCRIPT_COMMIT=\"$2\"/" "$T_MYTM" >"$_vt/my-tm.sh"
+		chmod 755 "$_vt/my-tm.sh"
+	}
+	_vg "$_vr" init -q
+	_vrel 0.9.1 ""
+	_vg "$_vr" add sh; _vg "$_vr" commit -q -m "release 0.9.1"; _vg "$_vr" tag v0.9.1
+	echo work >"$_vt/README"; _vg "$_vr" add sh; _vg "$_vr" commit -q -m "work past 0.9.1"
+	_vbase=$(git -C "$_vr" rev-parse --short HEAD)
+	_vrel 0.9.2 "$_vbase"
+	_vg "$_vr" commit -q -a -m "my-tm: release 0.9.2"
+	_vrc=$(git -C "$_vr" rev-parse --short HEAD)
+	_vout=$(_vv "$_vt/my-tm.sh")
+	t_match "at the untagged release: the release commit is the base" \
+		"$_vout" "^my-tm 0\.9\.2 ($_vrc: the 0\.9\.2 release commit, build "
+	echo sibling >"$_vr/sh/other/README"; _vg "$_vr" add sh; _vg "$_vr" commit -q -m "a sibling's commit"
+	echo test >>"$_vt/README"; _vg "$_vr" commit -q -a -m "one commit"
+	_vhead=$(git -C "$_vr" rev-parse --short HEAD)
+	_vout=$(_vv "$_vt/my-tm.sh")
+	t_match "one commit past it, the sibling's not counted: '$_vout'" \
+		"$_vout" "^my-tm 0\.9\.2+1 ($_vrc\.\.$_vhead: 1 commit(s) past the 0\.9\.2 release, unreleased, build "
+	t_eq "...and the older tag 0.9.1 is no base" "$(printf '%s' "$_vout" | count_match '0.9.1')" "0"
+	cp "$_vt/my-tm.sh" "$T_ROOT/vnogit/my-tm.sh"
+	_vout=$(_vv "$T_ROOT/vnogit/my-tm.sh")
+	t_match "a copy with no git shows its stamp only: '$_vout'" \
+		"$_vout" "^my-tm 0\.9\.2 (commit $_vbase, build [0-9a-f]*)\$"
+	## a copy promoted into a foreign repo (/LINKS/global) is not read by it
+	_vg "$T_ROOT/vforeign" init -q
+	cp "$_vt/my-tm.sh" "$T_ROOT/vforeign/my-tm.sh"
+	_vg "$T_ROOT/vforeign" add my-tm.sh; _vg "$T_ROOT/vforeign" commit -q -m promote
+	_vg "$T_ROOT/vforeign" tag v9.9
+	_vout=$(_vv "$T_ROOT/vforeign/my-tm.sh")
+	t_match "a copy in a foreign repo shows its stamp only: '$_vout'" \
+		"$_vout" "^my-tm 0\.9\.2 (commit $_vbase, build [0-9a-f]*)\$"
+	rm -rf "$_vr" "$T_ROOT/vnogit" "$T_ROOT/vforeign"
 }
 
 ## The suite runs in BLOCKS, in parallel. A place lost between them would be
