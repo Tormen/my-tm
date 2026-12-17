@@ -35,8 +35,8 @@ US="${US%.sh}"
 ## the commit this file was released from, written by the release (and by
 ## '--stamp-version'), so the ROOT-OWNED COPY the daemons run -- which has no
 ## git beside it -- can still say which commit it came from.
-MY_TM_VERSION="0.9.2"
-SCRIPT_COMMIT="4e60b0b"
+MY_TM_VERSION="0.9.3"
+SCRIPT_COMMIT="90829d5"
 
 ## The first 12 hex of this file's own SHA-256: the value that identifies the
 ## bytes. my-tm is COPIED to its installed path, so this is what tells the
