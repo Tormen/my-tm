@@ -289,6 +289,7 @@ JOBS_RUN_WITH_FULL_DISK_ACCESS=0
 JOBS_LAUNCHER="/Library/PrivilegedHelperTools/my-fda-my-tm"
 FDA_CMD="my-fda"
 LITTLE_SNITCH="my-little-snitch"
+MY_LOAD="/LINKS/bin/my-load"
 
 ## how long a mount made on the way into a command lives if the command dies
 ## without cleaning up.  Not user-tunable: it is a leak-reaper, not a policy.
@@ -325,6 +326,10 @@ MOUNT_TABLE_FILE=""
 ## The program the job plists run: the launcher when the jobs have Full Disk
 ## Access, otherwise my-tm itself. Set by --install; empty means my-tm.
 JOB_PROGRAM=""
+## --cpu-budget was given (the jobs' plists carry it), and this run's
+## arguments without it, each single-quoted for eval: what cpu_budget_enter
+## hands my-load to start.
+CPU_BUDGET=0; CPU_BUDGET_ARGV=""
 ## Where launchd reads its system jobs. Not a config key -- it is where macOS
 ## looks -- and only the suite points it elsewhere, the way it sets
 ## MOUNT_TABLE_FILE.
@@ -647,6 +652,14 @@ LITTLE_SNITCH="my-little-snitch" # writes the Little Snitch rules the jobs need
                                 # on go: any program via ssh, any host, each port
                                 # `ssh -G <host>` gives, owner system. "" or not
                                 # found = none checked or written
+MY_LOAD="/LINKS/bin/my-load"    # whose CPU budget the jobs wait in (absolute:
+                                # launchd's PATH lacks /LINKS/bin). --install
+                                # writes each job with --cpu-budget, which starts
+                                # it as `<MY_LOAD> run --cores 0 --priority 9
+                                # "my-tm <args>" -- my-tm <args>`: it waits only
+                                # while the budget is overrun or a run of
+                                # priority 9+ is ahead. "" = no budget, the jobs
+                                # start at once
 # --- backup control ---
 BACKUP_VOLUME=""                # "" = ask tmutil which destination this is.
                                 # Resolved ONCE at startup; the pre-backup
@@ -7857,8 +7870,11 @@ snitch_write() {
 ## The LaunchDaemon plist for one job, on stdout. Both output streams are
 ## captured -- <label>.log for stdout, <label>.err for stderr: a job without
 ## StandardOutPath discards everything it prints, and health reports on stdout.
+## With MY_LOAD set, my-tm's arguments start with --cpu-budget: the job waits
+## in my-load's CPU budget (cpu_budget_enter).
 job_plist() {
 	_jp_label="$1"; _jp_sched="$2"; shift 2
+	[ -n "$MY_LOAD" ] && set -- --cpu-budget "$@"
 	_jp_args=""
 	for _jp_a in "$@"; do
 		_jp_args="$_jp_args		<string>$_jp_a</string>
@@ -7882,6 +7898,30 @@ job_plist() {
 	printf '\t<key>StandardOutPath</key>\n\t<string>%s/%s.log</string>\n' "$LOG_DIR_ROOT" "$_jp_label"
 	printf '\t<key>StandardErrorPath</key>\n\t<string>%s/%s.err</string>\n' "$LOG_DIR_ROOT" "$_jp_label"
 	printf '</dict>\n</plist>\n'
+}
+
+## cpu_budget_enter <args>: --cpu-budget, the jobs' first argument. Become
+## `MY_LOAD run --cores 0 --priority 9 "my-tm <args>" -- my-tm <args>`, the same
+## pid, so the job waits only while my-load's CPU budget is overrun or a run of
+## priority 9+ is ahead -- and the launcher that started it still holds it, its
+## Full Disk Access with it. Returns when MY_LOAD is "", and with a warning when
+## its `budget` fails: the job then runs at once, never not at all.
+## main calls it through eval, with the run's own arguments (CPU_BUDGET_ARGV).
+# shellcheck disable=SC2120
+cpu_budget_enter() {
+	if [ -z "$MY_LOAD" ]; then
+		dbg "MY_LOAD is \"\" -- --cpu-budget: started at once"
+		return 0
+	fi
+	_cb_out=$("$MY_LOAD" budget 2>&1 </dev/null); _cb_rc=$?
+	if [ "$_cb_rc" -ne 0 ]; then
+		_cb_last=$(printf '%s\n' "$_cb_out" | sed -n '$p')
+		warn "--cpu-budget: started at once, outside my-load's CPU budget -- \`$MY_LOAD budget\` rc $_cb_rc: ${_cb_last:-no output}"
+		return 0
+	fi
+	_cb_self=$(abs_path "$0")
+	dbg "waiting in my-load's CPU budget: $MY_LOAD run --cores 0 --priority 9 \"$US $*\" -- $_cb_self $*"
+	exec "$MY_LOAD" run --cores 0 --priority 9 "$US $*" -- "$_cb_self" "$@"
 }
 
 ## same_plist <new> <installed> -- the same job: equal but for the installer
@@ -8693,8 +8733,10 @@ INSTALL & SET UP
                                  also allows, in Little Snitch, any program
                                  via ssh to any host on each ssh location's
                                  port (from ssh -G), owner system -- nobody
-                                 answers an alert for a job
-  --setup                        interactive setup of Time Machine itself --
+                                 answers an alert for a job. With MY_LOAD each
+                                 job runs my-tm --cpu-budget: it waits in
+                                 my-load's CPU budget first, at priority 9
+  --setup                      interactive setup of Time Machine itself --
                                  destinations, exclusions, quota.
                                  See \`--setup --help\` for the flags to do it
                                  from a script instead
@@ -8971,6 +9013,14 @@ dispatch_bare() {
 
 main() {
 	CMD=""
+	case " $* " in
+		*" --cpu-budget "*)
+			for _a in "$@"; do
+				[ "$_a" = "--cpu-budget" ] && continue
+				CPU_BUDGET_ARGV="$CPU_BUDGET_ARGV '$(printf '%s' "$_a" | sed "s/'/'\\\\''/g")'"
+			done
+			;;
+	esac
 	_n=$#
 	_i=0
 	while [ "$_i" -lt "$_n" ]; do
@@ -9007,6 +9057,7 @@ main() {
 			--config) CONFIG_FILE="${1:-}"; shift; _i=$(( _i + 1 )) ;;
 			--config=*) CONFIG_FILE="${_a#*=}" ;;
 			--create-config=*) CMD="--create-config"; set -- "$@" "${_a#*=}" ;;
+			--cpu-budget) CPU_BUDGET=1 ;;
 			--*)
 				if [ -z "$CMD" ]; then CMD="$_a"; else set -- "$@" "$_a"; fi
 				;;
@@ -9035,6 +9086,8 @@ main() {
 		--run-tests|--create-config|--help|--version) : ;;
 		*) config_refuse_old_names ;;
 	esac
+	## before anything this run does: the wait comes first
+	[ "$CPU_BUDGET" = "1" ] && eval "cpu_budget_enter $CPU_BUDGET_ARGV"
 
 	## Without --install there is no maintenance daemon, so nothing would ever
 	## reap a mount leaked by a kill -9. Reconcile and release expired ones on
@@ -14154,7 +14207,7 @@ t_test_install_launcher() {
 		"$(install_access_plan 2>&1 | count_match 'cannot')" "0"
 
 	MY_TM_BIN="/usr/local/sbin/my-tm"; LOG_DIR_ROOT="$T_ROOT/logs"
-	JOB_PROGRAM="$JOBS_LAUNCHER"
+	JOB_PROGRAM="$JOBS_LAUNCHER"; _il_ml="$MY_LOAD"; MY_LOAD=""
 	job_plist test.launcher.job 120s --maintenance >"$T_ROOT/lj.plist"
 	t_eq "the job plist runs the launcher, my-tm's arguments after it" \
 		"$(plutil -extract ProgramArguments.0 raw -o - "$T_ROOT/lj.plist") $(plutil -extract ProgramArguments.1 raw -o - "$T_ROOT/lj.plist")" \
@@ -14163,7 +14216,7 @@ t_test_install_launcher() {
 	job_plist test.launcher.job 120s --maintenance >"$T_ROOT/lj.plist"
 	t_eq "without it, my-tm itself" \
 		"$(plutil -extract ProgramArguments.0 raw -o - "$T_ROOT/lj.plist")" "/usr/local/sbin/my-tm"
-	rm -f "$T_ROOT/lj.plist"
+	rm -f "$T_ROOT/lj.plist"; MY_LOAD="$_il_ml"
 
 	_il_body=$(sed -n '/^cmd_install() {$/,/^}$/p' "$T_MYTM")
 	# shellcheck disable=SC2016  # the literal source text is matched, not a variable
@@ -14477,8 +14530,8 @@ t_test_network_volume_of() {
 
 t_test_job_plist_streams() {
 	printf '\nDaemon plists capture both output streams\n'
-	_jt_bin="${MY_TM_BIN:-}"; _jt_log="${LOG_DIR_ROOT:-}"
-	MY_TM_BIN="/usr/local/sbin/my-tm"; LOG_DIR_ROOT="$T_ROOT/logs"
+	_jt_bin="${MY_TM_BIN:-}"; _jt_log="${LOG_DIR_ROOT:-}"; _jt_ml="$MY_LOAD"
+	MY_TM_BIN="/usr/local/sbin/my-tm"; LOG_DIR_ROOT="$T_ROOT/logs"; MY_LOAD=""
 	_jt_f="$T_ROOT/job.plist"
 	job_plist test.my-tm.job 86400s health >"$_jt_f"
 	t_eq "the plist lints" "$(plutil -lint "$_jt_f" >/dev/null 2>&1 && echo ok)" "ok"
@@ -14489,7 +14542,78 @@ t_test_job_plist_streams() {
 	t_eq "the job runs the installed binary with its arguments" \
 		"$(plutil -extract ProgramArguments.1 raw -o - "$_jt_f" 2>/dev/null)" "health"
 	rm -f "$_jt_f"
-	MY_TM_BIN="$_jt_bin"; LOG_DIR_ROOT="$_jt_log"
+	MY_TM_BIN="$_jt_bin"; LOG_DIR_ROOT="$_jt_log"; MY_LOAD="$_jt_ml"
+}
+
+## REGRESSION (sh/my-tm task V; ada 2026-12-14 18:39, load 47 on 18 cores, two
+## my-rollout suites at once): the jobs started at once, beside whatever ran.
+## Each now waits in my-load's CPU budget: its plist passes --cpu-budget, and
+## my-tm becomes `my-load run --cores 0 --priority 9 "my-tm <args>" -- my-tm
+## <args>`, the same pid under the launcher. The real failure case is ada's own
+## my-load of 2026-12-17, whose tickets folder was mode 1770: `budget` said
+## ERROR 048, rc 1 -- the job must then run at once, never not at all.
+t_test_cpu_budget() {
+	printf '\nThe jobs wait in my-load'"'"'s CPU budget\n'
+	_cb_d="$T_ROOT/cpu-budget"; mkdir -p "$_cb_d"
+	_cb_bin="${MY_TM_BIN:-}"; _cb_log="${LOG_DIR_ROOT:-}"; _cb_ml="$MY_LOAD"; _cb_prog="${JOB_PROGRAM:-}"
+	MY_TM_BIN="/usr/local/sbin/my-tm"; LOG_DIR_ROOT="$T_ROOT/logs"
+	JOB_PROGRAM="/Library/PrivilegedHelperTools/my-fda-my-tm"; MY_LOAD="$_cb_d/my-load"
+	_cb_args() { plutil -convert json -o - "$1" | sed -n 's/.*"ProgramArguments":\(\[[^]]*\]\).*/\1/p'; }
+	job_plist test.cpu.job 120s backup "two words" >"$_cb_d/j.plist"
+	t_eq "with MY_LOAD, the launcher runs my-tm --cpu-budget, the job's arguments after it" \
+		"$(_cb_args "$_cb_d/j.plist")" \
+		'["\/Library\/PrivilegedHelperTools\/my-fda-my-tm","--cpu-budget","backup","two words"]'
+	MY_LOAD=""
+	job_plist test.cpu.job 120s backup "two words" >"$_cb_d/j.plist"
+	t_eq "MY_LOAD \"\": no --cpu-budget" \
+		"$(_cb_args "$_cb_d/j.plist")" \
+		'["\/Library\/PrivilegedHelperTools\/my-fda-my-tm","backup","two words"]'
+	MY_TM_BIN="$_cb_bin"; LOG_DIR_ROOT="$_cb_log"; MY_LOAD="$_cb_ml"; JOB_PROGRAM="$_cb_prog"
+
+	## a my-load that records what it was asked; `run` exits 42 without
+	## starting anything, so rc 42 proves my-tm became it (exec)
+	cat >"$_cb_d/my-load" <<'_EOF'
+#!/bin/dash
+for a in "$@"; do printf '%s|' "$a"; done >>"${0%/*}/asked"
+printf '\n' >>"${0%/*}/asked"
+case "$1" in
+	budget) [ -f "${0%/*}/broken" ] || { echo '{"room": 4}'; exit 0; }
+	        echo "ERROR 048: run: /var/lib/mine/my-load/run is not the tickets' folder --install makes (a folder, mode 1777, its lock in it) -- run \`my-load --install\` as root" >&2
+	        exit 1 ;;
+	run) exit 42 ;;
+esac
+_EOF
+	chmod 755 "$_cb_d/my-load"
+	## hermetic: every state path inside the suite's root
+	_cb_conf() {
+		printf 'MY_LOAD="%s"\nLOG_DIR="%s"\nCACHE_DIR="%s"\nCACHE_DIR_USER="%s"\nMOUNT_ROOT="%s"\nJOBS_DIR="%s"\n' \
+			"$1" "$_cb_d/log" "$T_ROOT/cache" "$T_ROOT/ucache" "$T_ROOT/mount" "$_cb_d" >"$_cb_d/conf"
+	}
+	_cb_conf "$_cb_d/my-load"
+	_cb_self=$(abs_path "$T_MYTM")
+	_cb_run() { MY_TM_CONFIG="$_cb_d/conf" dash "$T_MYTM" "$@"; }
+
+	_cb_out=$(_cb_run --cpu-budget --maintenance "a b" 2>&1); _cb_rc=$?
+	t_eq "the job becomes my-load run (its rc 42), nothing of its own printed" "$_cb_rc:$_cb_out" "42:"
+	t_eq "asked: budget, then run --cores 0 --priority 9 \"my-tm <args>\" -- my-tm <args>" \
+		"$(cat "$_cb_d/asked")" "budget|
+run|--cores|0|--priority|9|$US --maintenance a b|--|$_cb_self|--maintenance|a b|"
+
+	## the real case: ada's my-load answering ERROR 048
+	: >"$_cb_d/asked"; : >"$_cb_d/broken"
+	_cb_out=$(_cb_run --cpu-budget --version 2>"$_cb_d/err"); _cb_rc=$?
+	t_eq "budget failing: the job runs at once (--version answered, rc 0)" \
+		"$_cb_rc:$(printf '%s\n' "$_cb_out" | count_match "$US ")" "0:1"
+	t_eq "and warns once, naming budget's rc and its last line" \
+		"$(count_match "--cpu-budget: started at once, outside my-load's CPU budget -- \`$_cb_d/my-load budget\` rc 1: ERROR 048: run: /var/lib/mine/my-load/run is not the tickets' folder" <"$_cb_d/err")" "1"
+	t_eq "and never asks run" "$(cat "$_cb_d/asked")" "budget|"
+
+	## no my-load at that path at all
+	_cb_conf "$_cb_d/nosuch"
+	_cb_out=$(_cb_run --cpu-budget --version 2>"$_cb_d/err"); _cb_rc=$?
+	t_eq "my-load missing: runs at once too" "$_cb_rc:$(printf '%s\n' "$_cb_out" | count_match "$US ")" "0:1"
+	t_eq "warning with rc 127" "$(count_match "\`$_cb_d/nosuch budget\` rc 127: " <"$_cb_d/err")" "1"
+	rm -rf "$_cb_d"
 }
 
 ## REGRESSION: the three jobs --install writes carried no installer comment, so
@@ -15660,6 +15784,7 @@ _rt_list() {
 	_rt install_config                       && t_test_install_config
 	_rt install_logs                         && t_test_install_logs
 	_rt job_plist_streams                    && t_test_job_plist_streams
+	_rt cpu_budget                           && t_test_cpu_budget
 	_rt job_says_who_installed_it            && t_test_job_says_who_installed_it
 	_rt network_volume_of                    && t_test_network_volume_of
 	_rt opt_in_indexing                      && t_test_opt_in_indexing

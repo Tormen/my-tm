@@ -183,7 +183,9 @@ INSTALL & SET UP
                                  also allows, in Little Snitch, any program
                                  via ssh to any host on each ssh location's
                                  port (from ssh -G), owner system -- nobody
-                                 answers an alert for a job
+                                 answers an alert for a job. With MY_LOAD each
+                                 job runs my-tm --cpu-budget: it waits in
+                                 my-load's CPU budget first, at priority 9
   --setup                        interactive setup of Time Machine itself --
                                  destinations, exclusions, quota.
                                  See `--setup --help` for the flags to do it
@@ -1137,6 +1139,21 @@ there, and with `go` writes the missing ones through `LITTLE_SNITCH` (default
 * a rule of a narrower shape -- one script, one address, another owner than
   root or anyone -- is not counted: it covers another caller, not the job.
 
+### my-load's CPU budget for the jobs
+
+With `MY_LOAD` set (default `/LINKS/bin/my-load`, absolute: launchd's PATH
+lacks `/LINKS/bin`), every job's arguments start with `--cpu-budget`. my-tm
+then asks `<MY_LOAD> budget`, and on an answer becomes, the same pid,
+
+    my-load run --cores 0 --priority 9 "my-tm --maintenance" -- my-tm --maintenance
+
+so the job waits only while the budget is overrun or a run of priority 9+ is
+ahead -- never behind a test suite that merely asked first -- and
+`my-load budget -V` lists it while it runs. The launcher stays the job's
+program, so its Full Disk Access still covers my-tm. When `budget` fails, the
+job runs at once with one warning in its `.err` log naming `budget`'s exit
+status and last line; `MY_LOAD=""` writes the jobs without the flag.
+
 ## 10. Managing the backups *(spec)*
 
 * **`--setup`** — one place for everything that *changes Time Machine's own*
@@ -1747,6 +1764,7 @@ BACKUP_SCHEDULE="on-boot"       # space-separated, combinable. Examples:
 JOBS_RUN_WITH_FULL_DISK_ACCESS=0 # 1: the jobs run my-tm through JOBS_LAUNCHER (§9)
 JOBS_LAUNCHER="/Library/PrivilegedHelperTools/my-fda-my-tm"  # my-fda's my-fda-<NAME>
 FDA_CMD="my-fda"                # creates the launcher and grants it (§9)
+MY_LOAD="/LINKS/bin/my-load"    # the jobs wait in its CPU budget (§9); "" = not
 # --- backup control (from the old my-tm.sh) ---
 BACKUP_VOLUME=""                # "" = ask tmutil. Resolved ONCE at startup
 POST_BACKUP_DEFAULT="eject"     # none | unmount | eject, when a backup ends
