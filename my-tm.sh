@@ -323,6 +323,8 @@ BACKGROUND_JOB=0
 ## The mount table, read from this file instead of `mount` when set. Only the
 ## suite sets it, the way it sets FDA_PROBE.
 MOUNT_TABLE_FILE=""
+## Data volume used bytes override for tests (empty asks `df -k /System/Volumes/Data`).
+DATA_VOL_USED_BYTES=""
 ## The program the job plists run: the launcher when the jobs have Full Disk
 ## Access, otherwise my-tm itself. Set by --install; empty means my-tm.
 JOB_PROGRAM=""
@@ -3402,6 +3404,107 @@ tm_backup_running() {
 	tmutil status 2>/dev/null | grep -q 'Running = 1'
 }
 
+## Live Time Machine backup status from `tmutil status`, formatted for `status`
+## (one summary line, plus a second line explaining APFS projected totalBytes
+## when a run looks like a full-volume re-copy despite a prior backup or while
+## Percent is well ahead of bytes/totalBytes). Returns 1 when no backup runs.
+## Arg 1: "1" when a non-local location already holds a completed backup (table
+## or usage log), else "0". Arg 2: Data volume used bytes (empty asks df).
+tm_running_status() {           # [<has_prior_backup> [<data_used_bytes>]]
+	_trs_prior="${1:-0}"
+	_trs_data="${2:-}"
+	_trs_raw=$(tmutil status 2>/dev/null) || return 1
+	_trs_parsed=$(printf '%s\n' "$_trs_raw" | LC_ALL=C awk '
+		function val(s) {
+			sub(/^[^=]*=[[:space:]]*/, "", s)
+			sub(/;[[:space:]]*$/, "", s)
+			gsub(/^"|"$/, "", s)
+			return s
+		}
+		function f(v) { return (v == "" ? "-" : v) }
+		/^[[:space:]]*Running[[:space:]]*=/               { run = val($0) }
+		/^[[:space:]]*BackupPhase[[:space:]]*=/           { phase = val($0) }
+		/^[[:space:]]*DestinationMountPoint[[:space:]]*=/ { dest = val($0) }
+		/^[[:space:]]*Percent[[:space:]]*=/               { pct = val($0) }
+		/^[[:space:]]*TimeRemaining[[:space:]]*=/         { rem = val($0) }
+		/^[[:space:]]*bytes[[:space:]]*=/                 { bytes = val($0) }
+		/^[[:space:]]*totalBytes[[:space:]]*=/            { tbytes = val($0) }
+		/^[[:space:]]*files[[:space:]]*=/                 { files = val($0) }
+		/^[[:space:]]*totalFiles[[:space:]]*=/            { tfiles = val($0) }
+		END {
+			if (run != "1") exit 1
+			printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", f(phase), f(dest), f(pct), f(rem), f(bytes), f(tbytes), f(files), f(tfiles)
+		}
+	') || return 1
+	IFS="$(printf '\t')" read -r _trs_phase _trs_dest _trs_pct _trs_rem _trs_bytes _trs_tbytes _trs_files _trs_tfiles <<_TRSEOF
+$_trs_parsed
+_TRSEOF
+	[ "$_trs_phase" = "-" ] && _trs_phase=""
+	[ "$_trs_dest" = "-" ] && _trs_dest=""
+	[ "$_trs_pct" = "-" ] && _trs_pct=""
+	[ "$_trs_rem" = "-" ] && _trs_rem=""
+	[ "$_trs_bytes" = "-" ] && _trs_bytes=""
+	[ "$_trs_tbytes" = "-" ] && _trs_tbytes=""
+	[ "$_trs_files" = "-" ] && _trs_files=""
+	[ "$_trs_tfiles" = "-" ] && _trs_tfiles=""
+
+	_trs_line="Time Machine: ${_trs_phase:-Running}"
+	_trs_pct_int=""
+	if [ -n "$_trs_pct" ]; then
+		_trs_pct_disp=$(LC_ALL=C awk -v p="$_trs_pct" 'BEGIN{
+			v = p + 0
+			if (v <= 0) exit
+			if (v < 0.01) printf "<1%%"
+			else printf "%d%%", int(v * 100 + 0.5)
+		}')
+		_trs_pct_int=$(LC_ALL=C awk -v p="$_trs_pct" 'BEGIN{
+			v = p + 0
+			if (v > 0) printf "%d", int(v * 100 + 0.5)
+		}')
+		[ -n "$_trs_pct_disp" ] && _trs_line="$_trs_line $_trs_pct_disp"
+	fi
+	[ -n "$_trs_dest" ] && _trs_line="$_trs_line to $_trs_dest"
+	_trs_detail=""
+	_trs_bh=""; _trs_th=""
+	if [ -n "$_trs_tbytes" ] && LC_ALL=C awk -v t="$_trs_tbytes" 'BEGIN{exit !(t + 0 > 0)}'; then
+		_trs_bh=$(human_bytes "${_trs_bytes:-0}")
+		_trs_th=$(human_bytes "$_trs_tbytes")
+		if [ -n "$_trs_tfiles" ] && LC_ALL=C awk -v f="$_trs_tfiles" 'BEGIN{exit !(f + 0 > 0)}'; then
+			_trs_detail="$_trs_bh copied (${_trs_files:-0} files) of $_trs_th projected ($_trs_tfiles items)"
+		else
+			_trs_detail="$_trs_bh copied of $_trs_th projected"
+		fi
+	fi
+	if [ -n "$_trs_rem" ] && LC_ALL=C awk -v r="$_trs_rem" 'BEGIN{exit !(r + 0 > 0)}'; then
+		_trs_rem_s=$(LC_ALL=C awk -v r="$_trs_rem" 'BEGIN{printf "%d", int(r + 0.5)}')
+		_trs_detail="${_trs_detail:+$_trs_detail, }~$(human_age "$_trs_rem_s") left"
+	fi
+	[ -n "$_trs_detail" ] && _trs_line="$_trs_line -- $_trs_detail"
+	printf '%s\n' "$_trs_line"
+
+	## APFS Time Machine reports the whole volume's projected size as totalBytes
+	## even on incremental backups (unchanged items are propagated inside the
+	## backup store, not re-copied). Explain it when Percent already proves
+	## propagation (ahead of bytes/totalBytes by >=15 points) or when an early
+	## run's totalBytes matches >=75% of the Data volume despite a prior backup.
+	if [ -n "$_trs_th" ]; then
+		_trs_cpct=$(LC_ALL=C awk -v b="${_trs_bytes:-0}" -v t="$_trs_tbytes" 'BEGIN{printf "%d", int((b + 0) * 100 / (t + 0))}')
+		if [ -n "$_trs_pct_int" ] && [ "$_trs_pct_int" -ge $(( _trs_cpct + 15 )) ]; then
+			printf 'Time Machine: totalBytes (%s) is the APFS volume'"'"'s projected size, not bytes to copy -- unchanged files are propagated (%s%% done with %s copied)\n' \
+				"$_trs_th" "$_trs_pct_int" "$_trs_bh"
+		elif [ "$_trs_prior" = "1" ]; then
+			if [ -z "$_trs_data" ]; then
+				_trs_data=$(df -k /System/Volumes/Data 2>/dev/null | awk 'NR == 2 {printf "%.0f\n", $3 * 1024}')
+			fi
+			if [ -n "$_trs_data" ] && LC_ALL=C awk -v t="$_trs_tbytes" -v d="$_trs_data" 'BEGIN{exit !(d + 0 > 0 && (t + 0) * 100 >= (d + 0) * 75)}'; then
+				printf 'Time Machine: totalBytes (%s) matches the Data volume (~%s used) despite a prior backup -- APFS Time Machine reports the whole volume as totalBytes and propagates unchanged files once scanned, so early ETA runs high\n' \
+					"$_trs_th" "$(human_bytes "$_trs_data")"
+			fi
+		fi
+	fi
+	return 0
+}
+
 ## Does Time Machine back this Mac up on its own schedule? When it does, a
 ## finished run is a better trigger for indexing than any clock my-tm could keep.
 tm_autobackup_on() {
@@ -4546,6 +4649,7 @@ _EOF
 	_tbl="LOC	DESTINATION	SNAPS	SPAN	LAST	USED/FREE	INDEXED	INDEX	PER SNAP"
 	_now=$(now_epoch)
 	STATUS_FN_N=0; STATUS_FN_TEXT=""; STATUS_Q_TEXT=""; _run_lines=""
+	_has_prior_backup=0
 	## every read this status makes of ANOTHER Mac asks for that Mac's cached
 	## table only (remote_snap_names): a status opens nothing, here or there
 	STATUS_READ=1
@@ -4719,6 +4823,13 @@ $_h index: $_ixs"
 			esac
 		fi
 		status_footnote_flush "$_h"
+		if [ "$_t" != "local" ]; then
+			if [ -n "$_rows" ]; then
+				_has_prior_backup=1
+			elif usage_series "$_h" | LC_ALL=C awk -F'\t' '$4 + 0 > 0 { f = 1 } END { exit !f }'; then
+				_has_prior_backup=1
+			fi
+		fi
 		if [ "$(loc_kind "$_h")" = "image" ] && _run=$(image_running "$_t"); then
 			_run_lines="${_run_lines}$_h: Time Machine says $_run
 "
@@ -4744,6 +4855,10 @@ _EOF
 	done <<_FNEOF
 $STATUS_Q_TEXT$STATUS_FN_TEXT
 _FNEOF
+	if [ -z "$_only" ] && _tmr=$(tm_running_status "$_has_prior_backup" "$DATA_VOL_USED_BYTES"); then
+		_run_lines="${_run_lines}${_tmr}
+"
+	fi
 	while IFS= read -r _run; do
 		[ -n "$_run" ] && note "$_run"
 	done <<_RUNEOF
@@ -15707,6 +15822,190 @@ t_test_titles_run_exactly_those() {
 	rm -f "$T_ROOT/titles.one" "$T_ROOT/titles.unknown"
 }
 
+## Live Time Machine backup status in `status`: an APFS backup reports the
+## whole volume's Backup Projected Stats as totalBytes even the day after a
+## completed backup, which looks like a full re-copy and produces huge early
+## ETAs. `status` must name a running backup and explain APFS projected
+## totalBytes when Percent already outruns bytes/totalBytes or when totalBytes
+## matches the Data volume despite a prior backup (even one recorded only in
+## usage.<loc>.tsv), while staying silent on an idle Mac and not claiming
+## propagation on a genuine first backup or small incremental.
+t_test_status_reports_running_tm_backup() {
+	printf '\nstatus reports a running Time Machine backup and explains APFS projected totalBytes\n'
+	_sr_stub="$(t_stub_dir)/tmutil"
+	cp -p "$_sr_stub" "$T_ROOT/tmutil.sr"
+	_sr_no_dest=0
+	_sr_set_status() {
+		cat >"$T_ROOT/tm.status.out"
+		{
+			printf '#!/bin/sh\n'
+			# shellcheck disable=SC2016  # $1 expands when the stub runs
+			printf 'if [ "$1" = "status" ]; then cat "%s/tm.status.out"; exit 0; fi\n' "$T_ROOT"
+			if [ "$_sr_no_dest" = "1" ]; then
+				# shellcheck disable=SC2016  # $1 expands when the stub runs
+				printf 'if [ "$1" = "destinationinfo" ]; then exit 0; fi\n'
+			fi
+			printf 'exec "%s" "$@"\n' "$T_ROOT/tmutil.sr"
+		} >"$_sr_stub"
+		chmod 0755 "$_sr_stub"
+	}
+	_sr_save_data="$DATA_VOL_USED_BYTES"
+	DATA_VOL_USED_BYTES="550829555712" # 513 GiB
+
+	## 1. Idle (Running = 0): nothing printed about a live backup
+	_sr_set_status <<'_EOF'
+Backup session status:
+{
+    Running = 0;
+}
+_EOF
+	_sr_out=$(cmd_status 2>&1)
+	t_eq "idle Time Machine: no live backup line" \
+		"$(printf '%s\n' "$_sr_out" | count_match 'Time Machine: ')" "0"
+
+	## Isolate destinations and snapshot cache so prior backups come ONLY from
+	## usage.remote.tsv (mirroring a network destination whose share root shows
+	## no snapshots in status).
+	_sr_locs_save=$(cat "$T_ROOT/cache/locations.tsv")
+	_sr_cf=$(snapshots_cache_file)
+	_sr_had_cf=0
+	if [ -f "$_sr_cf" ]; then
+		cp -p "$_sr_cf" "$T_ROOT/snapshots.cache.sr"
+		_sr_had_cf=1
+		rm -f "$_sr_cf"
+	fi
+	_sr_no_dest=1
+	printf 'remote\t/Volumes/AbsentShare\t\n' >"$T_ROOT/cache/locations.tsv"
+	locations_run_cache_drop
+
+	## 2. Early run the day after a completed backup: totalBytes = 513 GiB
+	## (550.8 GB), bytes = 4.15 GiB, ETA ~17h, prior backup known only from
+	## usage.<loc>.tsv (remote row itself shows no snapshots)
+	printf '%s\t980000000000\t3100000000000\t51\t2026-12-23-091501\n' "$(( $(now_epoch) - 57600 ))" \
+		>"$T_ROOT/cache/usage.remote.tsv"
+	_sr_set_status <<'_EOF'
+Backup session status:
+{
+    BackupPhase = Copying;
+    DestinationMountPoint = "/Volumes/Backups of Test";
+    Progress =     {
+        Percent = "0.008098";
+        TimeRemaining = "63952";
+        bytes = 4460511232;
+        files = 420;
+        totalBytes = 550802976768;
+        totalFiles = 3121257;
+    };
+    Running = 1;
+}
+_EOF
+	_sr_out=$(cmd_status 2>&1)
+	t_match "early run: status names phase, <1%, destination, copied, projected and ETA" "$_sr_out" \
+		"Time Machine: Copying <1% to /Volumes/Backups of Test -- 4.15G copied (420 files) of 513.0G projected (3121257 items), ~17h left"
+	t_match "early run with prior backup in usage.tsv: explains APFS projected totalBytes" "$_sr_out" \
+		"matches the Data volume.*despite a prior backup -- APFS Time Machine reports the whole volume as totalBytes"
+
+	## 3. Mid-run: Percent (71%) far ahead of bytes/totalBytes (2%) directly proves propagation
+	_sr_set_status <<'_EOF'
+Backup session status:
+{
+    BackupPhase = Copying;
+    DestinationMountPoint = "/Volumes/Backups of Test";
+    Progress =     {
+        Percent = "0.7093077942971392";
+        TimeRemaining = "3681.84";
+        bytes = 11478876160;
+        files = 12830;
+        totalBytes = 550802976768;
+        totalFiles = 3121257;
+    };
+    Running = 1;
+}
+_EOF
+	_sr_out=$(cmd_status 2>&1)
+	t_match "mid-run: status shows 71%, copied, projected and ~1h left" "$_sr_out" \
+		"Time Machine: Copying 71% to /Volumes/Backups of Test -- 10.7G copied (12830 files) of 513.0G projected (3121257 items), ~1h left"
+	t_match "mid-run: proves propagation directly from Percent vs copied" "$_sr_out" \
+		"totalBytes (513.0G) is the APFS volume's projected size, not bytes to copy -- unchanged files are propagated (71% done with 10.7G copied)"
+
+	## 4. Genuine first backup (no prior backup anywhere, low Percent matching bytes/totalBytes):
+	## reports the backup, does NOT claim a prior backup or propagation
+	rm -f "$T_ROOT/cache/usage.remote.tsv"
+	_sr_set_status <<'_EOF'
+Backup session status:
+{
+    BackupPhase = Copying;
+    DestinationMountPoint = "/Volumes/Backups of Test";
+    Progress =     {
+        Percent = "0.008098";
+        TimeRemaining = "63952";
+        bytes = 4460511232;
+        files = 420;
+        totalBytes = 550802976768;
+        totalFiles = 3121257;
+    };
+    Running = 1;
+}
+_EOF
+	_sr_out=$(cmd_status 2>&1)
+	t_match "first backup: still names the running backup" "$_sr_out" \
+		"Time Machine: Copying <1% to /Volumes/Backups of Test"
+	t_eq "first backup: does not invent a prior-backup or propagation claim" \
+		"$(printf '%s\n' "$_sr_out" | count_match 'APFS')" "0"
+
+	## 5. Small incremental backup (2 GB totalBytes on 513 GiB disk): no full-volume note
+	printf '%s\t980000000000\t3100000000000\t51\t2026-12-23-091501\n' "$(( $(now_epoch) - 3600 ))" \
+		>"$T_ROOT/cache/usage.remote.tsv"
+	_sr_set_status <<'_EOF'
+Backup session status:
+{
+    BackupPhase = Copying;
+    DestinationMountPoint = "/Volumes/Backups of Test";
+    Progress =     {
+        Percent = "0.50";
+        TimeRemaining = "120";
+        bytes = 1073741824;
+        files = 50;
+        totalBytes = 2147483648;
+        totalFiles = 100;
+    };
+    Running = 1;
+}
+_EOF
+	_sr_out=$(cmd_status 2>&1)
+	t_match "small incremental: names backup" "$_sr_out" \
+		"Time Machine: Copying 50% to /Volumes/Backups of Test -- 1.00G copied (50 files) of 2.00G projected (100 items), ~2m left"
+	t_eq "small incremental: no full-volume APFS explanation" \
+		"$(printf '%s\n' "$_sr_out" | count_match 'APFS')" "0"
+
+	## 6. Preparing phase (Percent = -1, no bytes/totalBytes): clean line, no bogus 0%
+	_sr_set_status <<'_EOF'
+Backup session status:
+{
+    BackupPhase = FindingChanges;
+    DestinationMountPoint = "/Volumes/Backups of Test";
+    Progress =     {
+        Percent = "-1";
+    };
+    Running = 1;
+}
+_EOF
+	_sr_out=$(cmd_status 2>&1)
+	t_match "preparing phase: shows phase and destination without bogus percent or bytes" "$_sr_out" \
+		"Time Machine: FindingChanges to /Volumes/Backups of Test$"
+
+	DATA_VOL_USED_BYTES="$_sr_save_data"
+	mv -f "$T_ROOT/tmutil.sr" "$_sr_stub"
+	if [ "$_sr_had_cf" = "1" ]; then
+		mv -f "$T_ROOT/snapshots.cache.sr" "$_sr_cf"
+	else
+		rm -f "$_sr_cf"
+	fi
+	printf '%s\n' "$_sr_locs_save" >"$T_ROOT/cache/locations.tsv"
+	locations_run_cache_drop
+	rm -f "$T_ROOT/cache/usage.remote.tsv" "$T_ROOT/tm.status.out"
+}
+
 ## The run list: the tests in the order they run, one title and its function
 ## each -- t_test_<title>, or for a static test (source only, seconds) the
 ## title 'the suite: <name>' and t_test_<name>. It is walked to count the
@@ -15748,6 +16047,7 @@ _rt_list() {
 	_rt config_search_order                  && t_test_config_search_order
 	_rt attach_progress                      && t_test_attach_progress
 	_rt status_marks_guide_the_reader        && t_test_status_marks_guide_the_reader
+	_rt status_reports_running_tm_backup     && t_test_status_reports_running_tm_backup
 	_rt image_read_without_attaching         && t_test_image_read_without_attaching
 	_rt completion_follows_help              && t_test_completion_follows_help
 	_rt failed_read_is_not_absent            && t_test_failed_read_is_not_absent

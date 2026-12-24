@@ -343,6 +343,14 @@ horse   /Volumes/TimeMachine.Horse   71  2025-09-28..2026-09-17   1d?  3.59T/1.8
 ? ?? horse: the table as last read -- the destination is not attached; attach it (or mount it) and it is read live · the space as measured 1d ago -- attach the destination and it is measured live
 ```
 
+When Time Machine is running a backup on this Mac (`tmutil status` reports
+`Running = 1`), `status` also prints its phase, progress, copied vs projected
+bytes, and ETA under the table. Because APFS Time Machine reports the whole
+volume's projected size as `totalBytes` even on incremental backups (unchanged
+files are propagated inside the backup store rather than re-copied), `status`
+calls that out whenever `Percent` outruns `bytes/totalBytes` or `totalBytes`
+matches the Data volume despite a prior completed backup.
+
 Every line under the table **starts with the mark it answers** — `?`, `??`
 or a superscript number — so the eye goes from the cell straight to its
 answer, and every one says **what removes the mark**: attach the disk, run
